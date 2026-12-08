@@ -15,7 +15,7 @@ All patient data is synthetically generated. No real patient information or exte
 ## Project Structure
 
 ```text
-.
+IDS706-Major-Assignment-Apache-Kafka-Real-Time-Streaming
 ├── .github/                  # GitHub Actions CI/CD
 ├── .streamlit/               # Dashboard configuration
 ├── app/

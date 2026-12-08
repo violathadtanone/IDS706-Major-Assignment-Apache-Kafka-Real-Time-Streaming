@@ -10,7 +10,7 @@ The application monitors patient waiting times, treatment-bed utilization, emerg
 
 All patient data is synthetically generated. No real patient information or external data APIs are used.
 
-**Live Dashboard:** https://hospitalflow-viola.streamlit.app/
+**Dashboard URL:** https://hospitalflow-viola.streamlit.app/
 
 ## Project Structure
 

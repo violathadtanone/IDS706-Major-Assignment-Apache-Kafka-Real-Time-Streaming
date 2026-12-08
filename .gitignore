@@ -1,3 +1,5 @@
+.DS_Store
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -151,8 +153,10 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
-.venv
+.venv/
 env/
 venv/
 ENV/
@@ -204,7 +208,10 @@ cython_debug/
 #   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
 #   and can be added to the global gitignore or merged into this file. However, if you prefer, you
 #   could uncomment the following to ignore the entire vscode folder
-# .vscode/
+.vscode/
+.idea/
+.fleet/
+*.code-workspace
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
@@ -221,3 +228,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local databases and temporary test artifacts
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+logs/
+*.tmp
+*.temp
+*.swp
+*.swo
+test-results/

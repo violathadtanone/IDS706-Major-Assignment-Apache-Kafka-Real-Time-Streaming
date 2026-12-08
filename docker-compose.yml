@@ -1,0 +1,178 @@
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    hostname: kafka
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?Set KAFKA_CLUSTER_ID in .env}
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_NUM_PARTITIONS: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: ${KAFKA_RETENTION_HOURS:-72}
+      KAFKA_LOG_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:-536870912}
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "bash -ec ': </dev/tcp/127.0.0.1/9092'"
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  simulator:
+    profiles:
+      - simulator
+    image: hospitalflow-app:phase1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["python", "-m", "hospitalflow.producer"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-hospital-patient-events}
+      HOSPITALFLOW_SCENARIO: ${HOSPITALFLOW_SCENARIO:-normal}
+      HOSPITALFLOW_BED_CAPACITY: ${HOSPITALFLOW_BED_CAPACITY:-6}
+      HOSPITALFLOW_SIMULATION_SPEED: ${HOSPITALFLOW_SIMULATION_SPEED:-1}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 35s
+
+  storage:
+    profiles:
+      - storage
+    image: hospitalflow-app:phase1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["python", "-m", "hospitalflow.consumer"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-hospital-patient-events}
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-hospital-storage}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 35s
+
+  analytics:
+    profiles:
+      - analytics
+    image: hospitalflow-app:phase1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["python", "-m", "hospitalflow.analytics_consumer"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-hospital-patient-events}
+      KAFKA_GROUP_ID: ${KAFKA_ANALYTICS_GROUP_ID:-hospital-analytics}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      HOSPITALFLOW_BED_CAPACITY: ${HOSPITALFLOW_BED_CAPACITY:-6}
+      HOSPITALFLOW_ROLLING_WINDOW_MINUTES: ${HOSPITALFLOW_ROLLING_WINDOW_MINUTES:-60}
+      HOSPITALFLOW_CONGESTION_THRESHOLD: ${HOSPITALFLOW_CONGESTION_THRESHOLD:-}
+      HOSPITALFLOW_MAX_WAIT_MINUTES: ${HOSPITALFLOW_MAX_WAIT_MINUTES:-60}
+      HOSPITALFLOW_FORECAST_MODEL_NAME: ${HOSPITALFLOW_FORECAST_MODEL_NAME:-holt_linear_wait_v1}
+      HOSPITALFLOW_FORECAST_INTERVAL_MINUTES: ${HOSPITALFLOW_FORECAST_INTERVAL_MINUTES:-5}
+      HOSPITALFLOW_FORECAST_MINIMUM_HISTORY: ${HOSPITALFLOW_FORECAST_MINIMUM_HISTORY:-6}
+      HOSPITALFLOW_FORECAST_ALPHA: ${HOSPITALFLOW_FORECAST_ALPHA:-0.3}
+      HOSPITALFLOW_FORECAST_BETA: ${HOSPITALFLOW_FORECAST_BETA:-0.1}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 35s
+
+  dashboard:
+    profiles:
+      - dashboard
+    image: hospitalflow-app:phase1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint:
+      - streamlit
+      - run
+      - app/dashboard.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --browser.gatherUsageStats=false
+    environment:
+      PYTHONPATH: /app
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      HOSPITALFLOW_ROLLING_WINDOW_MINUTES: ${HOSPITALFLOW_ROLLING_WINDOW_MINUTES:-60}
+      HOSPITALFLOW_FORECAST_MODEL_NAME: ${HOSPITALFLOW_FORECAST_MODEL_NAME:-holt_linear_wait_v1}
+      HOSPITALFLOW_STALE_AFTER_SECONDS: ${HOSPITALFLOW_STALE_AFTER_SECONDS:-30}
+    ports:
+      - "${DASHBOARD_BIND_ADDRESS:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
+    networks:
+      - default
+      - dashboard_ingress
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17.12
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  kafka_data:
+  postgres_data:
+
+networks:
+  default:
+    internal: true
+  dashboard_ingress:
+    driver: bridge

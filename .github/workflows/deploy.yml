@@ -39,17 +39,11 @@ jobs:
         run: |
           repository="${GITHUB_REPOSITORY,,}"
           echo "value=ghcr.io/${repository}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-      - name: Log in to GitHub Container Registry
-        shell: bash
-        run: |
-          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io \
-            --username "$GITHUB_ACTOR" --password-stdin
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish immutable image
         shell: bash
         run: |
           docker build \
+            --provenance=false \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --tag hospitalflow-app:phase1 \
             --tag "$IMAGE" .

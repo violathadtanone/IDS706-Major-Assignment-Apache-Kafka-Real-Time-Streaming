@@ -3,10 +3,13 @@ set -Eeuo pipefail
 
 readonly REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly PROJECT_NAME="hospitalflow-ci-${GITHUB_RUN_ID:-local-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+readonly APP_IMAGE="${HOSPITALFLOW_APP_IMAGE:-hospitalflow-app:phase1}"
 readonly POSTGRES_PASSWORD="hospitalflow-ci-only-password"
 readonly READY_TIMEOUT_SECONDS=240
 readonly DATA_TIMEOUT_SECONDS=180
+readonly FORECAST_TIMEOUT_SECONDS=30
 
+export HOSPITALFLOW_APP_IMAGE="$APP_IMAGE"
 export KAFKA_CLUSTER_ID=4L6g3nShT-eMCtK--X86sw
 export KAFKA_TOPIC=hospital-patient-events
 export POSTGRES_DB=hospitalflow
@@ -46,7 +49,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker run --rm --entrypoint python hospitalflow-app:phase1 -c '
+docker run --rm --entrypoint python "$APP_IMAGE" -c '
 from hospitalflow.migrations import MIGRATIONS_DIR
 
 expected = {"002_analytics_forecasting", "003_bounded_retention"}
@@ -61,8 +64,8 @@ print(f"Discovered database migrations in the image: {sorted(found)}")
 '
 
 echo "Starting isolated HospitalFlow smoke-test stack: $PROJECT_NAME"
-timeout --signal=TERM --kill-after=10s "$READY_TIMEOUT_SECONDS" \
-    "${compose[@]}" up --detach --no-build
+"${compose[@]}" up --detach --no-build --wait \
+    --wait-timeout "$READY_TIMEOUT_SECONDS"
 
 topic_description="$(
     "${compose[@]}" exec --no-TTY kafka \
@@ -84,6 +87,18 @@ if [[ "$migration_count" != "2" ]]; then
     echo "Expected both database migrations to be recorded; found: $migration_count" >&2
     exit 1
 fi
+migration_index_count="$(
+    "${compose[@]}" exec --no-TTY postgres \
+        psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At \
+        -c "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('processed_events_retention_idx', 'analytics_state_retention_idx', 'forecast_observations_retention_idx', 'wait_forecasts_retention_idx');"
+)"
+if [[ "$migration_index_count" != "4" ]]; then
+    echo "Expected all four retention indexes from the migrations; found: $migration_index_count" >&2
+    exit 1
+fi
+
+"${compose[@]}" exec --no-TTY dashboard \
+    python -m pytest -q tests/integration/test_migrations.py
 
 deadline=$((SECONDS + DATA_TIMEOUT_SECONDS))
 matching_events=0
@@ -104,14 +119,35 @@ if [[ ! "$matching_events" =~ ^[0-9]+$ ]] || (( matching_events == 0 )); then
     exit 1
 fi
 
-groups="$(
-    "${compose[@]}" exec --no-TTY kafka \
-        /opt/kafka/bin/kafka-consumer-groups.sh \
-        --bootstrap-server kafka:9092 --list
-)"
+deadline=$((SECONDS + FORECAST_TIMEOUT_SECONDS))
+forecasted_snapshots=0
+while (( SECONDS < deadline )); do
+    forecasted_snapshots="$(
+        "${compose[@]}" exec --no-TTY postgres \
+            psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At \
+            -c "SELECT count(*) FROM metrics_snapshots WHERE forecast_processed_at_utc IS NOT NULL;" \
+            2>/dev/null | tr -d '[:space:]' || true
+    )"
+    if [[ "$forecasted_snapshots" =~ ^[0-9]+$ ]] && (( forecasted_snapshots > 0 )); then
+        break
+    fi
+    sleep 2
+done
+if [[ ! "$forecasted_snapshots" =~ ^[0-9]+$ ]] || (( forecasted_snapshots == 0 )); then
+    echo "Forecast worker did not process any snapshots within ${FORECAST_TIMEOUT_SECONDS}s" >&2
+    exit 1
+fi
+
 for group in "$KAFKA_GROUP_ID" "$KAFKA_ANALYTICS_GROUP_ID"; do
-    if ! grep -Fxq "$group" <<<"$groups"; then
-        echo "Expected independent Kafka consumer group $group to be active" >&2
+    group_state="$(
+        "${compose[@]}" exec --no-TTY kafka \
+            /opt/kafka/bin/kafka-consumer-groups.sh \
+            --bootstrap-server kafka:9092 --describe --group "$group" --state
+    )"
+    if ! grep -Eq "^${group}[[:space:]].*Stable[[:space:]]+[1-9][0-9]*([[:space:]]|$)" \
+        <<<"$group_state"; then
+        echo "Expected Kafka consumer group $group to have active members in Stable state" >&2
+        printf '%s\n' "$group_state" >&2
         exit 1
     fi
 done

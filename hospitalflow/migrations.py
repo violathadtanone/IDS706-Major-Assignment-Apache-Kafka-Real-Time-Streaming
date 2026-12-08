@@ -35,25 +35,25 @@ def apply_migrations(
     applied: list[str] = []
     for path in migration_files:
         version = path.stem
-        exists = connection.execute(
-            "SELECT 1 FROM schema_migrations WHERE version = %s",
-            (version,),
-        ).fetchone()
+        with connection.transaction():
+            exists = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = %s",
+                (version,),
+            ).fetchone()
+            if exists is None:
+                statements = [
+                    statement.strip()
+                    for statement in path.read_text(encoding="utf-8").split(";")
+                    if statement.strip()
+                ]
+                for statement in statements:
+                    connection.execute(statement, prepare=False)
+                connection.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (%s)",
+                    (version,),
+                )
         if exists is not None:
             continue
-
-        statements = [
-            statement.strip()
-            for statement in path.read_text(encoding="utf-8").split(";")
-            if statement.strip()
-        ]
-        with connection.transaction():
-            for statement in statements:
-                connection.execute(statement, prepare=False)
-            connection.execute(
-                "INSERT INTO schema_migrations (version) VALUES (%s)",
-                (version,),
-            )
         applied.append(version)
         LOGGER.info("Applied database migration %s", version)
     return applied
@@ -66,6 +66,7 @@ def main() -> int:
     )
     settings = StorageSettings.from_env()
     connection = connect_database(settings)
+    connection.autocommit = True
     try:
         applied = apply_migrations(connection)
         if not applied:

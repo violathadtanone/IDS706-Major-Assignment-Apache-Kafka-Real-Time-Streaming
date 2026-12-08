@@ -158,7 +158,7 @@ The independent analytics consumer maintains patient state and calculates:
 
 The default rolling window is 60 simulated minutes. Derived results are persisted in `metrics_snapshots` and displayed on the dashboard.
 
-## Sequential Modeling (Bonus)
+## Sequential Modeling
 
 Holt's linear trend method forecasts average patient waiting time at +15 and +30 simulated minutes using observations sampled every five simulated minutes.
 

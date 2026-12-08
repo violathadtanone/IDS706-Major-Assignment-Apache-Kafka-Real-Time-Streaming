@@ -1,7 +1,8 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 from hospitalflow.events import ALLOWED_TRANSITIONS
-from hospitalflow.simulator import PatientSimulator, _Patient
+from hospitalflow.simulator import PatientSimulator, RecoveredPatient, _Patient
 
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -117,3 +118,79 @@ def test_simulation_clock_cannot_move_backwards() -> None:
         assert "cannot move backwards" in str(error)
     else:
         raise AssertionError("backwards clock movement should be rejected")
+
+
+def test_normal_demand_peaks_and_recovers_without_sustained_backlog() -> None:
+    simulator = PatientSimulator(
+        scenario="normal", seed=42, start_time=START, run_id="normal-cycle"
+    )
+    transitions = simulator.advance_to(START + timedelta(hours=72))
+
+    assert any(
+        START + timedelta(hours=6) <= event.simulated_at < START + timedelta(hours=7)
+        and event.current_status == "ARRIVED"
+        for event in transitions
+    )
+    assert any(
+        START + timedelta(hours=7) <= event.simulated_at < START + timedelta(hours=8)
+        and event.current_status == "ARRIVED"
+        for event in transitions
+    )
+    assert simulator.completed_journeys > 0
+    assert simulator.waiting_patient_count < 20
+    assert simulator.beds_occupied <= simulator.bed_capacity
+
+
+def test_checkpoint_restores_rng_patients_and_stable_event_sequence() -> None:
+    simulator = PatientSimulator(
+        scenario="normal", seed=42, start_time=START, run_id="resumable-run"
+    )
+    simulator.advance_to(START + timedelta(hours=11))
+    restored = PatientSimulator.from_checkpoint(
+        json.loads(json.dumps(simulator.to_checkpoint()))
+    )
+
+    next_time = START + timedelta(hours=16)
+    assert simulator.advance_to(next_time) == restored.advance_to(next_time)
+    assert simulator.to_checkpoint() == restored.to_checkpoint()
+
+
+def test_legacy_recovery_preserves_over_capacity_until_it_clears() -> None:
+    simulator = PatientSimulator(
+        scenario="normal", bed_capacity=1, seed=42, start_time=START
+    )
+    recovered = [
+        RecoveredPatient(
+            patient_id=f"legacy-{index}",
+            age_group="18-64",
+            department="Emergency",
+            triage_level=2,
+            arrival_time=START - timedelta(hours=2),
+            simulated_at=START - timedelta(hours=1),
+            status="IN_TREATMENT",
+            wait_time_minutes=20.0,
+        )
+        for index in range(2)
+    ]
+    recovered.append(
+        RecoveredPatient(
+            patient_id="legacy-waiting",
+            age_group="65+",
+            department="Emergency",
+            triage_level=1,
+            arrival_time=START - timedelta(hours=3),
+            simulated_at=START - timedelta(hours=2),
+            status="WAITING",
+            wait_time_minutes=None,
+        )
+    )
+
+    transitions = simulator.adopt_active_patients(recovered, START)
+
+    assert transitions == []
+    assert simulator.beds_occupied == 2
+    assert simulator.waiting_patient_count == 1
+    assert simulator.max_beds_occupied == 2
+
+    simulator.advance_to(START + timedelta(minutes=1))
+    assert simulator.beds_occupied <= simulator.bed_capacity

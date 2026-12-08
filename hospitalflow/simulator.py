@@ -5,6 +5,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from hospitalflow.events import PatientTransition
 
@@ -12,10 +13,26 @@ from hospitalflow.events import PatientTransition
 @dataclass(frozen=True, slots=True)
 class Scenario:
     arrivals_per_simulated_hour: float
+    demand_phases: tuple[tuple[float, float], ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredPatient:
+    patient_id: str
+    age_group: str
+    department: str
+    triage_level: int
+    arrival_time: datetime
+    simulated_at: datetime
+    status: str
+    wait_time_minutes: float | None
 
 
 SCENARIOS = {
-    "normal": Scenario(arrivals_per_simulated_hour=4.0),
+    "normal": Scenario(
+        arrivals_per_simulated_hour=4.0,
+        demand_phases=((6.0, 4.0), (1.0, 10.0), (1.0, 2.0)),
+    ),
     "busy": Scenario(arrivals_per_simulated_hour=10.0),
     "surge": Scenario(arrivals_per_simulated_hour=20.0),
 }
@@ -51,6 +68,7 @@ class _Patient:
     status: str
     next_transition_at: datetime | None
     wait_time_minutes: float | None = None
+    department: str = DEPARTMENT
 
 
 class PatientSimulator:
@@ -76,22 +94,282 @@ class PatientSimulator:
         self._rng = random.Random(seed)
         self._patients: dict[str, _Patient] = {}
         self._last_simulated_time = self.start_time
-        self._next_arrival_at = self.start_time + self._next_arrival_delay()
+        self._next_arrival_at = self._next_arrival_after(self.start_time)
         self._arrival_sequence = 0
         self._event_sequence = 0
         self.patients_started = 0
         self.completed_journeys = 0
         self.max_beds_occupied = 0
         self.event_counts: Counter[str] = Counter()
+        self._recovered_over_capacity = 0
+        self._legacy_state_imported = False
 
     @staticmethod
     def _validate_time(value: datetime) -> None:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("simulation times must be timezone-aware")
 
-    def _next_arrival_delay(self) -> timedelta:
-        rate_per_second = self.scenario.arrivals_per_simulated_hour / 3600.0
-        return timedelta(seconds=self._rng.expovariate(rate_per_second))
+    def _arrival_rate_and_phase_seconds(
+        self, at: datetime
+    ) -> tuple[float, float | None]:
+        phases = self.scenario.demand_phases
+        if phases is None:
+            return self.scenario.arrivals_per_simulated_hour, None
+
+        elapsed_seconds = max(0.0, (at - self.start_time).total_seconds())
+        cycle_seconds = sum(duration * 3600.0 for duration, _ in phases)
+        position = elapsed_seconds % cycle_seconds
+        phase_start = 0.0
+        for duration_hours, rate in phases:
+            phase_seconds = duration_hours * 3600.0
+            phase_end = phase_start + phase_seconds
+            if position < phase_end:
+                return rate, phase_end - position
+            phase_start = phase_end
+        return phases[-1][1], cycle_seconds - position
+
+    def _next_arrival_after(self, at: datetime) -> datetime:
+        remaining_hazard = self._rng.expovariate(1.0)
+        cursor = at
+        while True:
+            rate, phase_seconds = self._arrival_rate_and_phase_seconds(cursor)
+            rate_per_second = rate / 3600.0
+            if phase_seconds is None:
+                return cursor + timedelta(seconds=remaining_hazard / rate_per_second)
+
+            phase_hazard = rate_per_second * phase_seconds
+            if remaining_hazard < phase_hazard:
+                return cursor + timedelta(seconds=remaining_hazard / rate_per_second)
+            remaining_hazard -= phase_hazard
+            cursor += timedelta(seconds=phase_seconds)
+
+    @property
+    def simulated_time(self) -> datetime:
+        return self._last_simulated_time
+
+    def to_checkpoint(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "scenario_name": self.scenario_name,
+            "bed_capacity": self.bed_capacity,
+            "start_time": self.start_time.isoformat(),
+            "run_id": self.run_id,
+            "last_simulated_time": self._last_simulated_time.isoformat(),
+            "next_arrival_at": self._next_arrival_at.isoformat(),
+            "arrival_sequence": self._arrival_sequence,
+            "event_sequence": self._event_sequence,
+            "patients_started": self.patients_started,
+            "completed_journeys": self.completed_journeys,
+            "max_beds_occupied": self.max_beds_occupied,
+            "recovered_over_capacity": self._recovered_over_capacity,
+            "legacy_state_imported": self._legacy_state_imported,
+            "event_counts": dict(self.event_counts),
+            "rng_state": self._rng.getstate(),
+            "patients": [
+                {
+                    "patient_id": patient.patient_id,
+                    "age_group": patient.age_group,
+                    "department": patient.department,
+                    "triage_level": patient.triage_level,
+                    "arrival_time": patient.arrival_time.isoformat(),
+                    "arrival_order": patient.arrival_order,
+                    "status": patient.status,
+                    "next_transition_at": (
+                        patient.next_transition_at.isoformat()
+                        if patient.next_transition_at is not None
+                        else None
+                    ),
+                    "wait_time_minutes": patient.wait_time_minutes,
+                }
+                for patient in sorted(
+                    self._patients.values(), key=lambda item: item.arrival_order
+                )
+            ],
+        }
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint: dict[str, Any],
+        scenario: str | None = None,
+        bed_capacity: int | None = None,
+    ) -> PatientSimulator:
+        if checkpoint.get("version") != 1:
+            raise ValueError("Unsupported simulator checkpoint version")
+
+        def parse_time(key: str) -> datetime:
+            value = datetime.fromisoformat(str(checkpoint[key]))
+            cls._validate_time(value)
+            return value
+
+        simulator = cls(
+            scenario=str(checkpoint["scenario_name"]),
+            bed_capacity=int(checkpoint["bed_capacity"]),
+            seed=0,
+            start_time=parse_time("start_time"),
+            run_id=str(checkpoint["run_id"]),
+        )
+        simulator._last_simulated_time = parse_time("last_simulated_time")
+        simulator._next_arrival_at = parse_time("next_arrival_at")
+        simulator._arrival_sequence = int(checkpoint["arrival_sequence"])
+        simulator._event_sequence = int(checkpoint["event_sequence"])
+        simulator.patients_started = int(checkpoint["patients_started"])
+        simulator.completed_journeys = int(checkpoint["completed_journeys"])
+        simulator.max_beds_occupied = int(checkpoint["max_beds_occupied"])
+        simulator.event_counts = Counter(
+            {str(key): int(value) for key, value in checkpoint["event_counts"].items()}
+        )
+        simulator._rng.setstate(_tuple_tree(checkpoint["rng_state"]))
+        simulator._patients = {
+            str(item["patient_id"]): _Patient(
+                patient_id=str(item["patient_id"]),
+                age_group=str(item["age_group"]),
+                department=str(item.get("department", DEPARTMENT)),
+                triage_level=int(item["triage_level"]),
+                arrival_time=datetime.fromisoformat(str(item["arrival_time"])),
+                arrival_order=int(item["arrival_order"]),
+                status=str(item["status"]),
+                next_transition_at=(
+                    datetime.fromisoformat(str(item["next_transition_at"]))
+                    if item["next_transition_at"] is not None
+                    else None
+                ),
+                wait_time_minutes=(
+                    float(item["wait_time_minutes"])
+                    if item["wait_time_minutes"] is not None
+                    else None
+                ),
+            )
+            for item in checkpoint["patients"]
+        }
+        simulator._recovered_over_capacity = int(
+            checkpoint.get(
+                "recovered_over_capacity",
+                max(0, simulator.beds_occupied - simulator.bed_capacity),
+            )
+        )
+        simulator._legacy_state_imported = bool(
+            checkpoint.get("legacy_state_imported", False)
+        )
+
+        selected_scenario = scenario or simulator.scenario_name
+        selected_capacity = (
+            bed_capacity if bed_capacity is not None else simulator.bed_capacity
+        )
+        simulator.reconfigure(selected_scenario, selected_capacity)
+        simulator._assert_invariants()
+        return simulator
+
+    def reconfigure(self, scenario: str, bed_capacity: int) -> None:
+        if scenario not in SCENARIOS:
+            raise ValueError(f"Unknown scenario: {scenario}")
+        if bed_capacity < 1:
+            raise ValueError("bed_capacity must be at least one")
+        if bed_capacity != self.bed_capacity and self.beds_occupied > bed_capacity:
+            raise ValueError(
+                "bed_capacity cannot be lower than the currently occupied beds"
+            )
+
+        scenario_changed = scenario != self.scenario_name
+        self.scenario_name = scenario
+        self.scenario = SCENARIOS[scenario]
+        self.bed_capacity = bed_capacity
+        self._recovered_over_capacity = max(0, self.beds_occupied - bed_capacity)
+        if scenario_changed:
+            self._next_arrival_at = self._next_arrival_after(
+                self._last_simulated_time
+            )
+
+    @property
+    def legacy_state_imported(self) -> bool:
+        return self._legacy_state_imported
+
+    def mark_legacy_state_imported(self) -> None:
+        self._legacy_state_imported = True
+
+    def adopt_active_patients(
+        self,
+        patients: list[RecoveredPatient],
+        simulated_now: datetime,
+    ) -> list[PatientTransition]:
+        self._validate_time(simulated_now)
+        if simulated_now < self._last_simulated_time:
+            raise ValueError("recovery time cannot precede the simulator checkpoint")
+
+        self._last_simulated_time = simulated_now
+        self._next_arrival_at = self._next_arrival_after(simulated_now)
+        arrival_order = self._arrival_sequence
+        adopted = 0
+        for recovered in patients:
+            if recovered.patient_id in self._patients:
+                continue
+            if recovered.status not in {
+                "ARRIVED",
+                "TRIAGED",
+                "WAITING",
+                "IN_TREATMENT",
+            }:
+                raise ValueError(
+                    f"Cannot recover non-active patient status {recovered.status}"
+                )
+            for value in (recovered.arrival_time, recovered.simulated_at):
+                self._validate_time(value)
+            if recovered.triage_level not in TRIAGE_DELAYS_MINUTES:
+                raise ValueError("recovered patient has an invalid triage level")
+            if not recovered.patient_id or not recovered.age_group or not recovered.department:
+                raise ValueError("recovered patient is missing required attributes")
+
+            arrival_order += 1
+            if recovered.status == "ARRIVED":
+                next_transition_at = max(
+                    simulated_now,
+                    recovered.simulated_at
+                    + timedelta(
+                        minutes=self._rng.uniform(
+                            *TRIAGE_DELAYS_MINUTES[recovered.triage_level]
+                        )
+                    ),
+                )
+            elif recovered.status == "TRIAGED":
+                next_transition_at = max(
+                    simulated_now,
+                    recovered.simulated_at + timedelta(minutes=1),
+                )
+            elif recovered.status == "IN_TREATMENT":
+                next_transition_at = max(
+                    simulated_now,
+                    recovered.simulated_at
+                    + timedelta(
+                        minutes=self._rng.uniform(
+                            *TREATMENT_DURATIONS_MINUTES[recovered.triage_level]
+                        )
+                    ),
+                )
+            else:
+                next_transition_at = None
+
+            self._patients[recovered.patient_id] = _Patient(
+                patient_id=recovered.patient_id,
+                age_group=recovered.age_group,
+                department=recovered.department,
+                triage_level=recovered.triage_level,
+                arrival_time=recovered.arrival_time,
+                arrival_order=arrival_order,
+                status=recovered.status,
+                next_transition_at=next_transition_at,
+                wait_time_minutes=recovered.wait_time_minutes,
+            )
+            adopted += 1
+
+        self._arrival_sequence = arrival_order
+        self.patients_started += adopted
+        self.max_beds_occupied = max(self.max_beds_occupied, self.beds_occupied)
+        self._recovered_over_capacity = max(
+            0, self.beds_occupied - self.bed_capacity
+        )
+        transitions = self._assign_beds(simulated_now)
+        self._assert_invariants()
+        return transitions
 
     @property
     def beds_occupied(self) -> int:
@@ -139,7 +417,9 @@ class PatientSimulator:
                 )
             ):
                 transitions.append(self._arrive(self._next_arrival_at))
-                self._next_arrival_at += self._next_arrival_delay()
+                self._next_arrival_at = self._next_arrival_after(
+                    self._next_arrival_at
+                )
             elif patient_due_at is not None and patient_due_at <= simulated_now:
                 transitions.extend(self._advance_patient(due_patient, patient_due_at))
             else:
@@ -161,7 +441,7 @@ class PatientSimulator:
             patient_id=patient.patient_id,
             simulated_at=at,
             age_group=patient.age_group,
-            department=DEPARTMENT,
+            department=patient.department,
             triage_level=patient.triage_level,
             previous_status=previous_status,
             current_status=patient.status,
@@ -222,6 +502,9 @@ class PatientSimulator:
             terminal_transition = self._transition(patient, at, previous_status)
             del self._patients[patient.patient_id]
             self.completed_journeys += 1
+            self._recovered_over_capacity = max(
+                0, self.beds_occupied - self.bed_capacity
+            )
             return [terminal_transition, *self._assign_beds(at)]
 
         raise RuntimeError(f"Unexpected scheduled patient status: {patient.status}")
@@ -259,7 +542,13 @@ class PatientSimulator:
 
     def _assert_invariants(self) -> None:
         occupied = self.beds_occupied
-        if occupied > self.bed_capacity:
+        if occupied > self.bed_capacity + self._recovered_over_capacity:
             raise RuntimeError("treatment bed capacity exceeded")
         if occupied < 0:
             raise RuntimeError("treatment bed occupancy cannot be negative")
+
+
+def _tuple_tree(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_tuple_tree(item) for item in value)
+    return value

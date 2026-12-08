@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from datetime import datetime
 
 import psycopg
 
 from hospitalflow.events import EVENT_TYPE, ValidatedPatientEvent
+from hospitalflow.simulator import RecoveredPatient
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,3 +95,51 @@ def persist_raw_event(
         )
         inserted = result.fetchone() is not None
     return inserted
+
+
+def load_active_patient_states(
+    connection: psycopg.Connection,
+) -> tuple[datetime | None, list[RecoveredPatient]]:
+    latest_simulated_at = connection.execute(
+        "SELECT MAX(simulated_at) FROM raw_events"
+    ).fetchone()[0]
+    rows = connection.execute(
+        """
+        WITH latest_patient_events AS (
+            SELECT DISTINCT ON (patient_id)
+                patient_id,
+                age_group,
+                department,
+                triage_level,
+                arrival_time_simulated,
+                simulated_at,
+                current_status,
+                wait_time_minutes
+            FROM raw_events
+            ORDER BY patient_id, emitted_at_utc DESC, event_id DESC
+        )
+        SELECT patient_id, age_group, department, triage_level,
+               arrival_time_simulated, simulated_at, current_status,
+               wait_time_minutes
+        FROM latest_patient_events
+        WHERE current_status = ANY(%s)
+        ORDER BY arrival_time_simulated, patient_id
+        """,
+        (["ARRIVED", "TRIAGED", "WAITING", "IN_TREATMENT"],),
+    ).fetchall()
+    patients = [
+        RecoveredPatient(
+            patient_id=row[0],
+            age_group=row[1],
+            department=row[2],
+            triage_level=row[3],
+            arrival_time=row[4],
+            simulated_at=row[5],
+            status=row[6],
+            wait_time_minutes=(
+                float(row[7]) if row[7] is not None else None
+            ),
+        )
+        for row in rows
+    ]
+    return latest_simulated_at, patients

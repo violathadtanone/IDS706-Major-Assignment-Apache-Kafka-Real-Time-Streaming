@@ -15,12 +15,14 @@ from hospitalflow.forecasting import (
     ForecastSettings,
     process_pending_forecasts,
 )
+from hospitalflow.retention import RetentionSettings, purge_expired_records
 from hospitalflow.storage import StorageSettings, connect_database
 
 
 LOGGER = logging.getLogger("hospitalflow.analytics")
 POLL_TIMEOUT_SECONDS = 1.0
-FORECAST_RETRY_SECONDS = 5.0
+FORECAST_RETRY_SECONDS = 1.0
+FORECAST_BATCH_SIZE = 100
 
 
 def kafka_consumer_config(settings: StorageSettings) -> dict[str, object]:
@@ -84,7 +86,11 @@ def _process_forecasts(
 ) -> int:
     connection = connect_database(storage_settings)
     try:
-        return process_pending_forecasts(connection, forecast_settings)
+        return process_pending_forecasts(
+            connection,
+            forecast_settings,
+            limit=FORECAST_BATCH_SIZE,
+        )
     finally:
         connection.close()
 
@@ -92,8 +98,17 @@ def _process_forecasts(
 def _attempt_forecasts(
     storage_settings: StorageSettings, forecast_settings: ForecastSettings
 ) -> int | None:
+    started = time.monotonic()
     try:
-        return _process_forecasts(storage_settings, forecast_settings)
+        processed = _process_forecasts(storage_settings, forecast_settings)
+        duration = time.monotonic() - started
+        if processed or duration >= 1.0:
+            LOGGER.info(
+                "Forecast batch completed: snapshots=%d duration_seconds=%.3f",
+                processed,
+                duration,
+            )
+        return processed
     except Exception:
         LOGGER.exception(
             "Optional forecasting failed; mandatory analytics continues"
@@ -101,16 +116,34 @@ def _attempt_forecasts(
         return None
 
 
+def _forecast_worker(
+    stop: threading.Event,
+    storage_settings: StorageSettings,
+    forecast_settings: ForecastSettings,
+) -> None:
+    while not stop.is_set():
+        _attempt_forecasts(storage_settings, forecast_settings)
+        stop.wait(FORECAST_RETRY_SECONDS)
+
+
 def run_analytics_consumer(
     settings: StorageSettings,
     analytics_config: AnalyticsConfig,
     forecast_settings: ForecastSettings,
     stop_event: threading.Event | None = None,
+    retention_settings: RetentionSettings | None = None,
 ) -> None:
     stop = stop_event or threading.Event()
+    retention = retention_settings or RetentionSettings.from_env()
     consumer = Consumer(kafka_consumer_config(settings))
     connection = None
-    next_forecast_attempt = 0.0
+    forecast_thread = threading.Thread(
+        target=_forecast_worker,
+        args=(stop, settings, forecast_settings),
+        name="hospitalflow-forecast-worker",
+        daemon=True,
+    )
+    next_retention_attempt = time.monotonic() + retention.interval_seconds
     try:
         connection = connect_database(settings)
         consumer.subscribe([settings.topic])
@@ -119,18 +152,22 @@ def run_analytics_consumer(
             settings.topic,
             settings.group_id,
         )
+        forecast_thread.start()
         while not stop.is_set():
             message = consumer.poll(POLL_TIMEOUT_SECONDS)
             if message is not None:
                 process_message(message, consumer, connection, analytics_config)
 
-            now = time.monotonic()
-            if now >= next_forecast_attempt:
-                processed = _attempt_forecasts(settings, forecast_settings)
-                if processed:
-                    LOGGER.info("Processed %s pending forecast snapshots", processed)
-                next_forecast_attempt = now + FORECAST_RETRY_SECONDS
+            if time.monotonic() >= next_retention_attempt:
+                deleted = purge_expired_records(connection, retention)
+                LOGGER.info("Applied bounded database retention: %s", deleted)
+                next_retention_attempt = time.monotonic() + retention.interval_seconds
     finally:
+        stop.set()
+        if forecast_thread.is_alive():
+            forecast_thread.join(timeout=30)
+            if forecast_thread.is_alive():
+                LOGGER.error("Forecast worker did not stop within 30 seconds")
         try:
             consumer.close()
         finally:

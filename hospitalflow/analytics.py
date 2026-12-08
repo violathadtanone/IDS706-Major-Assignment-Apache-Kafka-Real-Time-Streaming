@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -9,10 +10,11 @@ from typing import Any
 
 import psycopg
 
-from hospitalflow.events import EVENT_TYPE, ValidatedPatientEvent
+from hospitalflow.events import ALLOWED_TRANSITIONS, EVENT_TYPE, ValidatedPatientEvent
 
 
 ACTIVE_STATUSES = ("ARRIVED", "TRIAGED", "WAITING", "IN_TREATMENT")
+LOGGER = logging.getLogger("hospitalflow.analytics")
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,13 +92,15 @@ def calculate_alerts(
 def calculate_utilization(occupied: int, capacity: int) -> float:
     if capacity < 1:
         raise ValueError("capacity must be at least one")
-    if occupied < 0 or occupied > capacity:
-        raise ValueError("occupied beds must be between zero and capacity")
+    if occupied < 0:
+        raise ValueError("occupied beds cannot be negative")
     return occupied * 100.0 / capacity
 
 
 def _validate_patient_sequence(
-    connection: psycopg.Connection, event: ValidatedPatientEvent
+    connection: psycopg.Connection,
+    event: ValidatedPatientEvent,
+    calculated_at_utc: datetime,
 ) -> None:
     transition = event.transition
     row = connection.execute(
@@ -104,11 +108,41 @@ def _validate_patient_sequence(
         (transition.patient_id,),
     ).fetchone()
     if row is None:
-        if transition.previous_status is not None:
+        if transition.previous_status is None:
+            return
+        if (
+            transition.previous_status not in ACTIVE_STATUSES
+            or transition.current_status
+            not in ALLOWED_TRANSITIONS.get(transition.previous_status, frozenset())
+        ):
             raise ValueError(
                 f"Patient {transition.patient_id} has no analytics state for "
                 f"previous status {transition.previous_status}"
             )
+        connection.execute(
+            """
+            INSERT INTO analytics_state (
+                patient_id, current_status, triage_level, arrival_time_simulated,
+                last_event_id, updated_at_utc
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (
+                transition.patient_id,
+                transition.previous_status,
+                transition.triage_level,
+                transition.arrival_time_simulated,
+                transition.event_id,
+                calculated_at_utc,
+            ),
+        )
+        LOGGER.warning(
+            "Recovered missing prior analytics state from transition "
+            "event_id=%s patient_id=%s previous_status=%s",
+            transition.event_id,
+            transition.patient_id,
+            transition.previous_status,
+        )
         return
     if row[0] != transition.previous_status:
         raise ValueError(
@@ -287,7 +321,7 @@ def persist_analytics_event(
         if not _insert_processed_event(connection, event):
             return None
 
-        _validate_patient_sequence(connection, event)
+        _validate_patient_sequence(connection, event, calculated_at)
         _update_patient_state(connection, event, calculated_at)
         values = _calculate_snapshot_values(
             connection,

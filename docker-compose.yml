@@ -49,8 +49,19 @@ services:
       HOSPITALFLOW_SCENARIO: ${HOSPITALFLOW_SCENARIO:-normal}
       HOSPITALFLOW_BED_CAPACITY: ${HOSPITALFLOW_BED_CAPACITY:-6}
       HOSPITALFLOW_SIMULATION_SPEED: ${HOSPITALFLOW_SIMULATION_SPEED:-1}
+      HOSPITALFLOW_SIMULATOR_STATE_PATH: /data/simulator.sqlite
+      HOSPITALFLOW_RECOVER_ACTIVE_STATE: ${HOSPITALFLOW_RECOVER_ACTIVE_STATE:-true}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - simulator_data:/data
     depends_on:
       kafka:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     restart: unless-stopped
     stop_grace_period: 35s
@@ -106,6 +117,12 @@ services:
       HOSPITALFLOW_FORECAST_MINIMUM_HISTORY: ${HOSPITALFLOW_FORECAST_MINIMUM_HISTORY:-6}
       HOSPITALFLOW_FORECAST_ALPHA: ${HOSPITALFLOW_FORECAST_ALPHA:-0.3}
       HOSPITALFLOW_FORECAST_BETA: ${HOSPITALFLOW_FORECAST_BETA:-0.1}
+      HOSPITALFLOW_RAW_EVENT_RETENTION_DAYS: ${HOSPITALFLOW_RAW_EVENT_RETENTION_DAYS:-30}
+      HOSPITALFLOW_DEDUPE_RETENTION_DAYS: ${HOSPITALFLOW_DEDUPE_RETENTION_DAYS:-7}
+      HOSPITALFLOW_SNAPSHOT_RETENTION_DAYS: ${HOSPITALFLOW_SNAPSHOT_RETENTION_DAYS:-30}
+      HOSPITALFLOW_TERMINAL_STATE_RETENTION_DAYS: ${HOSPITALFLOW_TERMINAL_STATE_RETENTION_DAYS:-30}
+      HOSPITALFLOW_RETENTION_BATCH_SIZE: ${HOSPITALFLOW_RETENTION_BATCH_SIZE:-2000}
+      HOSPITALFLOW_RETENTION_INTERVAL_SECONDS: ${HOSPITALFLOW_RETENTION_INTERVAL_SECONDS:-86400}
     depends_on:
       kafka:
         condition: service_healthy
@@ -113,6 +130,24 @@ services:
         condition: service_healthy
     restart: unless-stopped
     stop_grace_period: 35s
+
+  migrate:
+    profiles:
+      - ops
+    image: hospitalflow-app:phase1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["python", "-m", "hospitalflow.migrations"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   dashboard:
     profiles:
@@ -170,6 +205,7 @@ services:
 volumes:
   kafka_data:
   postgres_data:
+  simulator_data:
 
 networks:
   default:

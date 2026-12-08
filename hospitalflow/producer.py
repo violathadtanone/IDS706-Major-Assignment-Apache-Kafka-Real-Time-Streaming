@@ -15,11 +15,18 @@ from confluent_kafka import Producer
 
 from hospitalflow.events import event_json
 from hospitalflow.simulator import PatientSimulator, SCENARIOS
+from hospitalflow.simulator_store import PendingEvent, SimulatorOutbox
+from hospitalflow.storage import (
+    StorageSettings,
+    connect_database,
+    load_active_patient_states,
+)
 
 
 LOGGER = logging.getLogger("hospitalflow.producer")
 TICK_SECONDS = 0.1
 FLUSH_TIMEOUT_SECONDS = 30.0
+CHECKPOINT_INTERVAL_SECONDS = 5.0
 
 
 class KafkaDeliveryError(RuntimeError):
@@ -35,6 +42,8 @@ class ProducerSettings:
     simulation_minutes_per_real_second: float = 1.0
     duration_seconds: float | None = None
     seed: int | None = None
+    checkpoint_path: str | None = None
+    recover_active_state: bool = False
 
     def __post_init__(self) -> None:
         if not self.bootstrap_servers:
@@ -49,6 +58,8 @@ class ProducerSettings:
             raise ValueError("simulation speed must be positive")
         if self.duration_seconds is not None and self.duration_seconds <= 0:
             raise ValueError("duration_seconds must be positive")
+        if self.checkpoint_path == "":
+            raise ValueError("checkpoint_path must be non-empty when set")
 
 
 class KafkaPublisher:
@@ -74,12 +85,17 @@ class KafkaPublisher:
             raise KafkaDeliveryError(f"Kafka delivery failed: {failures}")
 
     def publish(self, transition: Any, emitted_at_utc: datetime) -> None:
-        value = event_json(transition, emitted_at_utc)
+        self.publish_payload(
+            transition.patient_id,
+            event_json(transition, emitted_at_utc),
+        )
+
+    def publish_payload(self, patient_id: str, value: str) -> None:
         while True:
             try:
                 self._client.produce(
                     self._topic,
-                    key=transition.patient_id,
+                    key=patient_id,
                     value=value,
                     on_delivery=self._on_delivery,
                 )
@@ -135,16 +151,111 @@ def run_producer(
 
     publisher = KafkaPublisher(client, settings.topic)
     started_at = monotonic()
-    simulation_start = utc_now()
-    simulator = PatientSimulator(
-        scenario=settings.scenario,
-        bed_capacity=settings.bed_capacity,
-        seed=settings.seed,
-        start_time=simulation_start,
+    store = (
+        SimulatorOutbox(settings.checkpoint_path)
+        if settings.checkpoint_path is not None
+        else None
     )
-    events_generated = 0
+    checkpoint = store.load_checkpoint() if store is not None else None
+    recovered_transitions = []
+    if checkpoint is None:
+        latest_simulated_at = None
+        recovered_patients = []
+        if store is not None and settings.recover_active_state:
+            database_settings = StorageSettings.from_env()
+            connection = connect_database(database_settings)
+            try:
+                latest_simulated_at, recovered_patients = load_active_patient_states(
+                    connection
+                )
+            finally:
+                connection.close()
+        simulator = PatientSimulator(
+            scenario=settings.scenario,
+            bed_capacity=settings.bed_capacity,
+            seed=settings.seed,
+            start_time=latest_simulated_at or utc_now(),
+        )
+        if store is not None and settings.recover_active_state:
+            recovered_transitions = simulator.adopt_active_patients(
+                recovered_patients, simulator.simulated_time
+            )
+            simulator.mark_legacy_state_imported()
+            LOGGER.info(
+                "Imported %d active patient state(s) from raw event history",
+                len(recovered_patients),
+            )
+        if store is not None:
+            recovered_events = [
+                PendingEvent(
+                    event_id=transition.event_id,
+                    patient_id=transition.patient_id,
+                    payload=event_json(transition, utc_now()),
+                )
+                for transition in recovered_transitions
+            ]
+            store.save_checkpoint_and_events(
+                simulator.to_checkpoint(), recovered_events
+            )
+    else:
+        simulator = PatientSimulator.from_checkpoint(
+            checkpoint,
+            scenario=settings.scenario,
+            bed_capacity=settings.bed_capacity,
+        )
+        if (
+            store is not None
+            and settings.recover_active_state
+            and not simulator.legacy_state_imported
+        ):
+            database_settings = StorageSettings.from_env()
+            connection = connect_database(database_settings)
+            try:
+                latest_simulated_at, recovered_patients = load_active_patient_states(
+                    connection
+                )
+            finally:
+                connection.close()
+            recovery_time = max(
+                simulator.simulated_time,
+                latest_simulated_at or simulator.simulated_time,
+            )
+            recovered_transitions = simulator.adopt_active_patients(
+                recovered_patients, recovery_time
+            )
+            simulator.mark_legacy_state_imported()
+            LOGGER.info(
+                "Imported %d active patient state(s) from raw event history",
+                len(recovered_patients),
+            )
+            recovery_events = [
+                PendingEvent(
+                    event_id=transition.event_id,
+                    patient_id=transition.patient_id,
+                    payload=event_json(transition, utc_now()),
+                )
+                for transition in recovered_transitions
+            ]
+            store.save_checkpoint_and_events(
+                simulator.to_checkpoint(), recovery_events
+            )
+    simulation_start = simulator.simulated_time
+    events_generated = len(recovered_transitions)
+    last_checkpoint_at = started_at
+
+    def publish_pending() -> None:
+        if store is None:
+            return
+        pending = store.pending_events()
+        if not pending:
+            return
+        for event in pending:
+            publisher.publish_payload(event.patient_id, event.payload)
+        publisher.flush()
+        store.acknowledge([event.event_id for event in pending])
 
     try:
+        publish_pending()
         while not stop.is_set():
             elapsed = monotonic() - started_at
             if (
@@ -155,9 +266,29 @@ def run_producer(
             simulated_now = simulation_start + timedelta(
                 minutes=elapsed * settings.simulation_minutes_per_real_second
             )
-            for transition in simulator.advance_to(simulated_now):
-                publisher.publish(transition, utc_now())
-                events_generated += 1
+            transitions = simulator.advance_to(simulated_now)
+            if store is None:
+                for transition in transitions:
+                    publisher.publish(transition, utc_now())
+                    events_generated += 1
+            elif transitions:
+                events = [
+                    PendingEvent(
+                        event_id=transition.event_id,
+                        patient_id=transition.patient_id,
+                        payload=event_json(transition, utc_now()),
+                    )
+                    for transition in transitions
+                ]
+                store.save_checkpoint_and_events(
+                    simulator.to_checkpoint(), events
+                )
+                events_generated += len(events)
+                publish_pending()
+                last_checkpoint_at = monotonic()
+            elif monotonic() - last_checkpoint_at >= CHECKPOINT_INTERVAL_SECONDS:
+                store.save_checkpoint_and_events(simulator.to_checkpoint())
+                last_checkpoint_at = monotonic()
             client.poll(0)
             pause = TICK_SECONDS
             if settings.duration_seconds is not None:
@@ -166,7 +297,11 @@ def run_producer(
             if pause:
                 sleep(pause)
     finally:
-        publisher.flush()
+        try:
+            publisher.flush()
+        finally:
+            if store is not None:
+                store.close()
 
     elapsed = monotonic() - started_at
     return RunSummary(
@@ -212,6 +347,15 @@ def _parse_args(argv: list[str] | None = None) -> ProducerSettings:
         help="Stop after this many real seconds; run indefinitely if omitted",
     )
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--recover-active-state",
+        action=argparse.BooleanOptionalAction,
+        default=_boolean_env("HOSPITALFLOW_RECOVER_ACTIVE_STATE", True),
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        default=os.getenv("HOSPITALFLOW_SIMULATOR_STATE_PATH", "/data/simulator.sqlite"),
+    )
     args = parser.parse_args(argv)
     return ProducerSettings(
         bootstrap_servers=args.bootstrap_servers,
@@ -221,7 +365,21 @@ def _parse_args(argv: list[str] | None = None) -> ProducerSettings:
         simulation_minutes_per_real_second=args.simulation_minutes_per_real_second,
         duration_seconds=args.duration_seconds,
         seed=args.seed,
+        checkpoint_path=args.checkpoint_path,
+        recover_active_state=args.recover_active_state,
     )
+
+
+def _boolean_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean value")
 
 
 def main(argv: list[str] | None = None) -> int:

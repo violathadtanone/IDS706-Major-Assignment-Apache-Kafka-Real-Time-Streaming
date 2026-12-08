@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import logging
 import os
+from html import escape
 from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any
 
+# Prime Plotly's lazily imported array checks before concurrent Streamlit sessions.
+import numpy as np
+import numpy.ma
+import pandas as pd
 import plotly.graph_objects as go
 import psycopg
 import streamlit as st
@@ -15,6 +20,8 @@ from hospitalflow.dashboard_data import (
     DashboardSection,
     Freshness,
     classify_freshness,
+    format_patient_display_id,
+    format_wait_minutes,
     load_dashboard_data,
 )
 from hospitalflow.forecasting import MODEL_NAME
@@ -23,9 +30,9 @@ from hospitalflow.storage import StorageSettings, connect_database
 
 LOGGER = logging.getLogger("hospitalflow.dashboard")
 LOGGER.setLevel(logging.INFO)
-CHART_HEIGHT = 320
-FORECAST_CHART_HEIGHT = 380
-BLUE_PALETTE = ("#012169", "#00539B", "#0577B1", "#5B9ACB")
+CHART_HEIGHT = 280
+FORECAST_CHART_HEIGHT = 350
+BLUE_PALETTE = ("#012169", "#00539B", "#0577B1", "#64748B")
 STATUS_LABELS = {
     "ARRIVED": "Arrived",
     "TRIAGED": "Triaged",
@@ -47,107 +54,210 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .stApp { background: #F7F9FC; }
+    .stApp { background: #F5F7FA; color: #1E293B; }
     .block-container {
-        max-width: 1440px;
-        padding-top: 1.15rem;
-        padding-bottom: 1.5rem;
+        max-width: 1320px;
+        padding: 2.55rem 1.4rem 1.5rem;
     }
-    h2 {
+    h2, h3, [data-testid="stMarkdownContainer"] h2 {
         color: #012169;
-        font-size: 1.55rem !important;
+        font-size: 1.12rem !important;
         font-weight: 700 !important;
-        margin-top: 1.15rem !important;
-        margin-bottom: 0.6rem !important;
+        margin-top: 1rem !important;
+        margin-bottom: 0.55rem !important;
     }
-    h3 {
-        color: #012169;
-        font-size: 1.28rem !important;
-        font-weight: 700 !important;
-    }
-    [data-testid="stMetric"] {
-        padding: 2px 0;
-    }
-    [data-testid="stMetricValue"] {
-        color: #012169;
-        font-size: 1.85rem;
-        font-weight: 700;
-    }
-    [data-testid="stMetricLabel"] {
-        color: #334A68;
-        font-size: 0.98rem;
-        font-weight: 650;
-    }
-    [data-testid="stVerticalBlockBorderWrapper"] {
-        background: #FFFFFF;
-        border-color: #D7E0EC;
-        border-radius: 8px;
-    }
-    [data-testid="stCaptionContainer"] {
-        color: #52647C;
-        font-size: 0.88rem;
-    }
-    .hf-header {
+    .hf-brand {
         display: flex;
-        min-height: 132px;
-        flex-direction: column;
-        justify-content: center;
-        background: #012169;
-        color: #FFFFFF;
-        border-radius: 10px;
-        padding: 22px 30px;
-        margin: 0 0 8px;
+        align-items: center;
+        gap: 12px;
+        padding: 6px 0 2px;
     }
+    .hf-brand-icon {
+        width: 42px;
+        height: 42px;
+        display: grid;
+        place-items: center;
+        flex: 0 0 42px;
+        border-radius: 8px;
+        background: #012169;
+    }
+    .hf-brand-icon svg { width: 25px; height: 25px; }
     .hf-title {
-        color: #FFFFFF;
-        font-size: 2.7rem;
-        font-weight: 700;
-        line-height: 1.2;
+        color: #012169;
+        font-size: 31px;
+        font-weight: 750;
+        line-height: 1.08;
         margin: 0;
     }
     .hf-subtitle {
-        color: #E8F1FA;
-        font-size: 1.25rem;
-        margin: 5px 0 0;
+        color: #64748B;
+        font-size: 14px;
+        line-height: 1.3;
+        margin: 4px 0 0;
     }
-    .hf-disclaimer {
-        color: #52647C;
-        font-size: 0.9rem;
-        margin: 4px 0 10px;
-    }
-    .hf-status {
-        border: 1px solid #E0E6EF;
+    .hf-header-status {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-height: 34px;
+        padding: 0 10px;
+        border: 1px solid #E2E8F0;
         border-radius: 8px;
-        padding: 9px 14px;
         background: #FFFFFF;
-        margin: 4px 0 12px;
+        color: #1E293B;
+        font-size: 11px;
+        font-weight: 700;
+        white-space: nowrap;
     }
-    .hf-status-live { color: #236B45; }
-    .hf-status-stale { color: #8A5A00; }
-    .hf-status-offline { color: #B42318; }
-    .hf-status-awaiting { color: #00539B; }
+    .hf-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 22px;
+        min-height: 40px;
+        padding: 7px 12px;
+        margin: 3px 0 12px;
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        background: #FFFFFF;
+        color: #64748B;
+        font-size: 12px;
+    }
+    .hf-meta-item { white-space: nowrap; }
+    .hf-meta strong { color: #1E293B; font-weight: 650; }
+    .hf-live-state {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: #1E293B;
+        font-weight: 700;
+    }
+    .hf-status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #0577B1;
+    }
+    .hf-status-stale .hf-status-dot { background: #D97706; }
+    .hf-status-offline .hf-status-dot { background: #DC2626; }
+    .hf-status-awaiting .hf-status-dot { background: #64748B; }
+    .hf-kpi-card {
+        box-sizing: border-box;
+        min-height: 112px;
+        height: 100%;
+        padding: 14px 16px;
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        background: #FFFFFF;
+    }
+    .hf-chart-title {
+        margin: 3px 2px 5px;
+        color: #012169;
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.25;
+    }
+    .hf-kpi-label {
+        color: #64748B;
+        font-size: 13px;
+        font-weight: 650;
+        line-height: 1.2;
+    }
+    .hf-kpi-value {
+        margin-top: 7px;
+        color: #012169;
+        font-size: 31px;
+        font-weight: 750;
+        line-height: 1.12;
+        letter-spacing: -0.02em;
+    }
+    .hf-kpi-caption {
+        overflow: hidden;
+        margin-top: 5px;
+        color: #64748B;
+        font-size: 12px;
+        line-height: 1.25;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .hf-alerts, .hf-forecast-card, .hf-chart-card, .hf-events-card {
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        background: #FFFFFF;
+    }
+    .hf-alerts {
+        padding: 12px 16px;
+        margin-top: 12px;
+    }
+    .hf-alert-line {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 12px;
+        color: #1E293B;
+        font-size: 13px;
+        font-weight: 650;
+    }
+    .hf-alert-copy {
+        margin-top: 4px;
+        color: #64748B;
+        font-size: 12px;
+        line-height: 1.35;
+    }
+    .hf-alerts.warning { border-left: 4px solid #D97706; }
+    .hf-alerts.critical { border-left: 4px solid #DC2626; }
+    .hf-alerts.quiet { border-left: 4px solid #0577B1; }
+    .hf-chart-card, .hf-forecast-card, .hf-events-card {
+        padding: 8px 12px 4px;
+    }
+    .hf-prediction {
+        min-height: 65px;
+        padding: 10px 12px;
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        background: #F5F7FA;
+    }
+    .hf-prediction-label {
+        color: #64748B;
+        font-size: 12px;
+        font-weight: 650;
+    }
+    .hf-prediction-value {
+        margin-top: 4px;
+        color: #012169;
+        font-size: 22px;
+        font-weight: 750;
+        line-height: 1.15;
+    }
+    .hf-prediction-baseline {
+        margin-top: 2px;
+        color: #64748B;
+        font-size: 11px;
+    }
+    .hf-model-note {
+        margin: 8px 0 6px;
+        color: #52647C;
+        font-size: 12px;
+        line-height: 1.4;
+    }
+    [data-testid="stDataFrame"] { border-radius: 6px; }
+    [data-testid="stToggle"] label { color: #1E293B; font-weight: 650; }
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        border-color: #E2E8F0;
+        border-radius: 8px;
+        background: #FFFFFF;
+    }
     @media (max-width: 700px) {
-        .block-container { padding-top: 0.6rem; }
-        .hf-header { min-height: 108px; padding: 16px; }
-        .hf-title { font-size: 2rem; }
-        .hf-subtitle { font-size: 1rem; }
+        .block-container { padding: 0.45rem 0.75rem 1rem; }
+        .hf-title { font-size: 25px; }
+        .hf-brand-icon { width: 36px; height: 36px; flex-basis: 36px; }
+        .hf-kpi-card { min-height: 104px; padding: 12px; }
+        .hf-kpi-value { font-size: 26px; }
+        .hf-meta { gap: 7px 12px; }
+        .hf-kpi-caption { white-space: normal; }
     }
     </style>
     """,
-    unsafe_allow_html=True,
-)
-st.markdown(
-    """
-    <div class="hf-header">
-      <p class="hf-title">HospitalFlow</p>
-      <p class="hf-subtitle">Emergency Department Operations Intelligence</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-st.markdown(
-    '<p class="hf-disclaimer">Synthetic data only · Academic project · '
-    "Not affiliated with Duke University or any healthcare provider.</p>",
     unsafe_allow_html=True,
 )
 
@@ -162,88 +272,69 @@ def _format_timestamp(value: datetime | None, label: str) -> str:
 
 def _freshness_status(freshness: Freshness) -> tuple[str, str]:
     if freshness.state == "live":
-        return "LIVE · RECENT EVENTS", "live"
+        return "Live", "live"
     if freshness.state == "stale":
-        return "STALE · NO RECENT EVENTS", "stale"
-    return "AWAITING EVENTS", "awaiting"
+        return "Stale", "stale"
+    return "Awaiting data", "awaiting"
 
 
 def _render_system_status(
     data: DashboardData | None,
     freshness: Freshness | None,
-    query_seconds: float | None = None,
     error: str | None = None,
+    header_status: Any | None = None,
 ) -> None:
+    latest = data.latest_snapshot if data is not None else None
     if error is not None:
-        st.markdown(
-            '<div class="hf-status hf-status-offline"><strong>'
-            "OFFLINE · DATABASE UNAVAILABLE</strong></div>",
-            unsafe_allow_html=True,
-        )
-        st.error("Unable to refresh PostgreSQL data. Check service health and configuration.")
-        return
-    if data is None or data.latest_snapshot is None or freshness is None:
-        label, css_state = _freshness_status(Freshness("awaiting", None))
-        st.markdown(
-            f'<div class="hf-status hf-status-{css_state}"><strong>{label}</strong>'
-            "</div>",
-            unsafe_allow_html=True,
-        )
-        st.info("No analytics snapshots are available yet. Start the simulator and consumers.")
-        return
+        label, css_state = "Offline", "offline"
+    elif latest is None or freshness is None:
+        label, css_state = "Awaiting data", "awaiting"
+    else:
+        label, css_state = _freshness_status(freshness)
 
-    label, css_state = _freshness_status(freshness)
-    st.markdown(
-        f'<div class="hf-status hf-status-{css_state}"><strong>{label}</strong></div>',
-        unsafe_allow_html=True,
+    if header_status is not None:
+        header_status.markdown(
+            f"""
+            <div class="hf-header-status hf-status-{css_state}">
+              <span class="hf-status-dot"></span>{escape(label.upper())}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    last_event = (
+        _format_timestamp(latest["latest_event_emitted_at_utc"], "UTC")
+        if latest is not None
+        else "Unavailable"
     )
-    latest = data.latest_snapshot
-    last_event = latest["latest_event_emitted_at_utc"]
-    simulated_at = latest["simulated_at"]
-    latency = latest["pipeline_latency_seconds"]
-    status_columns = st.columns([1.15, 1.4, 1.05, 1.4, 1.0], gap="small")
-    status_columns[0].caption(
-        f"Last event · UTC\n{_format_timestamp(last_event, 'UTC')}"
-    )
+    latency = latest["pipeline_latency_seconds"] if latest is not None else None
     latency_display = (
         f"{float(latency):.2f} sec"
         if latency is not None and float(latency) >= 0
         else "Unavailable"
     )
-    status_columns[1].caption(
-        f"Pipeline latency\n{latency_display}"
+    simulated_at = (
+        _format_timestamp(latest["simulated_at"], "simulated")
+        if latest is not None
+        else "Unavailable"
     )
-    status_columns[2].caption(
-        f"Dashboard query\n{query_seconds:.2f} sec"
-        if query_seconds is not None
-        else "Dashboard query\nUnavailable"
+    st.markdown(
+        f"""
+        <div class="hf-meta">
+          <span class="hf-meta-item"><strong>Synthetic data</strong></span>
+          <span class="hf-meta-item"><strong>Last updated · UTC</strong> {last_event}</span>
+          <span class="hf-meta-item"><strong>Pipeline latency</strong> {latency_display}</span>
+          <span class="hf-meta-item"><strong>Simulated time</strong> {simulated_at}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    status_columns[3].caption(
-        f"Simulated clock\n{_format_timestamp(simulated_at, 'simulated')}"
-    )
-    status_columns[4].caption("Data source\nPostgreSQL")
-    if freshness.state == "stale" and freshness.age_seconds is not None:
-        st.warning(
-            f"Latest event is {freshness.age_seconds:.0f} seconds old; "
-            "displayed metrics reflect the last persisted snapshot."
-        )
-
-
-def _format_wait_minutes(value: Any) -> str:
-    if value is None:
-        return "—"
-    minutes = float(value)
-    if minutes < 0:
-        return "Unavailable"
-    if minutes < 60:
-        return f"{minutes:,.1f} min"
-    whole_tenths = round(minutes * 10)
-    hours, remaining_tenths = divmod(whole_tenths, 600)
-    return f"{hours:,}h {remaining_tenths / 10:04.1f}m"
+    if error is not None:
+        st.caption("Live metrics are temporarily unavailable; no fallback values are shown.")
 
 
 def _metric_value(value: Any, suffix: str = "") -> str:
-    if value is None:
+    if value is None or value is np.ma.core.masked or value is pd.NA:
         return "—"
     if isinstance(value, int):
         return f"{value:,}{suffix}"
@@ -253,35 +344,14 @@ def _metric_value(value: Any, suffix: str = "") -> str:
 def _render_kpis(data: DashboardData) -> None:
     latest = data.latest_snapshot
     rolling_window = int(os.getenv("HOSPITALFLOW_ROLLING_WINDOW_MINUTES", "60"))
-    window_description = f"trailing {rolling_window} simulated minutes"
     if latest is None:
-        values: list[tuple[str, str, str, str]] = [
-            ("Active ED patients", "—", "Active visits", "Currently active emergency visits."),
-            ("Waiting patients", "—", "In the waiting room", "Patients currently awaiting treatment."),
-            (
-                "Rolling average wait",
-                "—",
-                window_description,
-                f"Arrival-to-treatment average in the {window_description}.",
-            ),
-            (
-                "Treatment bed utilization",
-                "—",
-                "Occupied / configured beds",
-                "Occupied treatment beds divided by configured capacity.",
-            ),
-            (
-                "ED throughput",
-                "—",
-                window_description,
-                f"Admissions and discharges in the {window_description}.",
-            ),
-            (
-                "Predicted wait · +30 sim min",
-                "—",
-                "Latest persisted Holt estimate",
-                "Forecast persisted by the independent analytics consumer.",
-            ),
+        values: list[tuple[str, str, str]] = [
+            ("Active patients", "—", "Currently in the ED"),
+            ("Waiting room", "—", "Awaiting treatment"),
+            ("Average wait", "—", "Arrival to treatment"),
+            ("Bed utilization", "—", "Occupied / configured beds"),
+            ("ED throughput", "—", f"Admissions + discharges · {rolling_window} sim min"),
+            ("Predicted wait · +30 min", "—", "Holt estimate · simulated time"),
         ]
     else:
         forecast_model_name = os.getenv(
@@ -296,146 +366,154 @@ def _render_kpis(data: DashboardData) -> None:
             ),
             None,
         )
-        occupied = latest["treatment_beds_occupied"]
-        capacity = latest["treatment_bed_capacity"]
-        rolling_wait = latest["rolling_average_wait_minutes"]
-        forecast_help = (
-            f"Latest persisted Holt estimate; "
-            f"{float(thirty_minute_forecast):,.1f} simulated minutes."
-            if thirty_minute_forecast is not None
-            else "No persisted +30-minute Holt forecast is available."
-        )
         values = [
             (
-                "Active ED patients",
+                "Active patients",
                 _metric_value(latest["active_patient_count"]),
                 "Currently in the ED",
-                "Patients in an active emergency-department status.",
             ),
             (
-                "Waiting patients",
+                "Waiting room",
                 _metric_value(latest["waiting_patient_count"]),
                 "Awaiting treatment",
-                "Patients currently in the waiting room.",
             ),
             (
-                "Rolling average wait",
-                _format_wait_minutes(rolling_wait),
-                f"Arrival to treatment · {window_description}",
-                (
-                    f"Precise value: {float(rolling_wait):,.1f} simulated minutes."
-                    if rolling_wait is not None
-                    else "No treatment-start observations in the rolling window."
-                ),
+                f"Average wait · {rolling_window} min",
+                format_wait_minutes(latest["rolling_average_wait_minutes"]),
+                "Arrival to treatment · simulated time",
             ),
             (
-                "Treatment bed utilization",
+                "Bed utilization",
                 f"{float(latest['treatment_bed_utilization_percent']):.0f}%",
-                f"{occupied:,} / {capacity:,} occupied",
-                "Occupied treatment beds divided by configured bed capacity.",
+                (
+                    f"{latest['treatment_beds_occupied']:,} of "
+                    f"{latest['treatment_bed_capacity']:,} beds occupied"
+                ),
             ),
             (
                 "ED throughput",
                 _metric_value(latest["throughput_count"], " visits"),
-                f"Admissions + discharges · {window_description}",
-                f"Admissions and discharges over the {window_description}.",
+                f"Admissions + discharges · {rolling_window} sim min",
             ),
             (
-                "Predicted wait · +30 sim min",
-                _format_wait_minutes(thirty_minute_forecast),
-                "Holt forecast · not calculated in dashboard",
-                forecast_help,
+                "Predicted wait · +30 min",
+                format_wait_minutes(thirty_minute_forecast),
+                "Holt estimate · simulated time",
             ),
         ]
 
     for row_start in (0, 3):
-        columns = st.columns(3, gap="medium")
+        columns = st.columns(3, gap="small")
         for column, metric in zip(columns, values[row_start : row_start + 3]):
-            label, value, context, help_text = metric
+            label, value, context = metric
             with column:
-                with st.container(border=True):
-                    st.metric(label, value, help=help_text)
-                    st.caption(context)
+                st.markdown(
+                    f"""
+                    <div class="hf-kpi-card" role="group" aria-label="{escape(label)}">
+                      <div class="hf-kpi-label">{escape(label)}</div>
+                      <div class="hf-kpi-value">{escape(value)}</div>
+                      <div class="hf-kpi-caption">{escape(context)}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
 
 def _render_alerts(data: DashboardData) -> None:
     latest = data.latest_snapshot
     if latest is None:
-        st.info("Alerts will appear when analytics snapshots are available.")
-        return
-    reasons = latest["alert_reasons"] or []
-    if not reasons:
-        with st.container(border=True):
-            st.success("No active operational alerts in the latest persisted snapshot.")
-        return
-    alert_items = [
-        f"**{reason.replace('_', ' ').title()}** — "
-        f"{ALERT_MESSAGES.get(reason, 'An operational alert was recorded.')}"
-        for reason in reasons
-    ]
-    with st.container(border=True):
-        st.markdown(f"**{len(reasons)} active operational alerts**")
-        st.markdown("  \n".join(alert_items))
-        oldest_wait = latest["oldest_wait_minutes"]
-        if oldest_wait is not None:
-            st.caption(
-                f"Oldest current wait: {_format_wait_minutes(oldest_wait)} "
-                f"({float(oldest_wait):,.1f} simulated minutes)."
+        state, summary, detail = "quiet", "Operational alerts", "Awaiting analytics data."
+    else:
+        reasons = latest["alert_reasons"] or []
+        if not reasons:
+            state, summary, detail = (
+                "quiet",
+                "No active operational alerts",
+                "Current persisted snapshot is within configured thresholds.",
             )
+        else:
+            state = "critical" if latest["capacity_alert"] else "warning"
+            names = ", ".join(escape(reason.replace("_", " ").title()) for reason in reasons)
+            details = [
+                ALERT_MESSAGES.get(reason, "An operational alert was recorded.")
+                for reason in reasons
+            ]
+            oldest_wait = latest["oldest_wait_minutes"]
+            if oldest_wait is not None:
+                details.append(
+                    f"Oldest current wait: {format_wait_minutes(oldest_wait)}."
+                )
+            summary = f"{len(reasons)} active alert{'s' if len(reasons) != 1 else ''} · {names}"
+            detail = " ".join(details)
+    st.markdown(
+        f"""
+        <div class="hf-alerts {state}">
+          <div class="hf-alert-line"><span>Operational alerts</span><span>{summary}</span></div>
+          <div class="hf-alert-copy">{escape(detail)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-def _base_figure(title: str, y_title: str, height: int = CHART_HEIGHT) -> go.Figure:
+def _base_figure(y_title: str, height: int = CHART_HEIGHT) -> go.Figure:
     figure = go.Figure()
     figure.update_layout(
-        title={
-            "text": title,
-            "x": 0.03,
-            "xanchor": "left",
-            "font": {"size": 17, "color": "#012169"},
-        },
         height=height,
-        margin={"l": 24, "r": 20, "t": 58, "b": 56},
+        margin={"l": 54, "r": 16, "t": 18, "b": 66},
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
-        font={"family": "Arial, sans-serif", "color": "#012169", "size": 14},
+        font={"family": "Arial, sans-serif", "color": "#1E293B", "size": 12},
         legend={
             "orientation": "h",
-            "y": -0.24,
+            "y": -0.29,
+            "yanchor": "top",
             "x": 0,
-            "font": {"size": 13, "color": "#334A68"},
+            "font": {"size": 11, "color": "#1E293B"},
         },
         hovermode="x unified",
         uirevision="hospitalflow-charts",
     )
     figure.update_xaxes(
         showgrid=True,
-        gridcolor="#EDF1F6",
+        gridcolor="#E2E8F0",
         title_text="Simulated time",
-        title_font={"size": 13},
-        tickfont={"size": 12},
+        title_font={"size": 12},
+        tickfont={"size": 11},
+        nticks=6,
+        tickformat="%H:%M",
     )
     figure.update_yaxes(
         title_text=y_title,
-        gridcolor="#DDE5EF",
+        gridcolor="#E2E8F0",
         zeroline=False,
-        title_font={"size": 13},
-        tickfont={"size": 12},
+        title_font={"size": 12},
+        tickfont={"size": 11},
     )
     return figure
 
 
-def _render_operational_charts(data: DashboardData) -> None:
-    first_row = st.columns(2, gap="large")
-    second_row = st.columns(2, gap="large")
+def _render_chart_card(title: str, figure: go.Figure, key: str) -> None:
+    with st.container(border=True):
+        st.markdown(
+            f'<div class="hf-chart-title">{escape(title)}</div>',
+            unsafe_allow_html=True,
+        )
+        st.plotly_chart(
+            figure,
+            width="stretch",
+            key=key,
+            on_select="ignore",
+        )
 
+
+def _render_operational_charts(data: DashboardData) -> None:
     if not data.trend:
-        for column in (*first_row, *second_row):
-            with column:
-                with st.container(border=True):
-                    st.info("No analytics history is available for this chart yet.")
+        st.info("Operational charts will appear when analytics history is available.")
         return
 
-    active_figure = _base_figure("Active and waiting population", "Patients")
+    first_row = st.columns(2, gap="small")
+    active_figure = _base_figure("Patients")
     active_figure.add_trace(
         go.Scatter(
             x=[row["simulated_at"] for row in data.trend],
@@ -455,55 +533,62 @@ def _render_operational_charts(data: DashboardData) -> None:
         )
     )
     with first_row[0]:
-        with st.container(border=True):
-            st.plotly_chart(
-                active_figure,
-                width="stretch",
-                key="active-waiting-chart",
-                on_select="ignore",
-            )
+        _render_chart_card(
+            "Active vs waiting population", active_figure, "active-waiting-chart"
+        )
 
     distribution = data.status_distribution
     with first_row[1]:
         if distribution:
             status_figure = go.Figure(
-                go.Pie(
-                    labels=[
+                go.Bar(
+                    x=[row["patient_count"] for row in distribution],
+                    y=[
                         STATUS_LABELS.get(row["current_status"], row["current_status"])
                         for row in distribution
                     ],
-                    values=[row["patient_count"] for row in distribution],
-                    hole=0.56,
-                    marker={"colors": list(BLUE_PALETTE)},
-                    textinfo="label+value",
-                    sort=False,
+                    orientation="h",
+                    marker={"color": list(BLUE_PALETTE[: len(distribution)])},
+                    text=[row["patient_count"] for row in distribution],
+                    textposition="outside",
+                    cliponaxis=False,
                 )
             )
             status_figure.update_layout(
-                title={
-                    "text": "Current active ED status",
-                    "x": 0.03,
-                    "font": {"size": 17, "color": "#012169"},
-                },
                 height=CHART_HEIGHT,
-                margin={"l": 20, "r": 20, "t": 58, "b": 20},
+                margin={"l": 125, "r": 34, "t": 12, "b": 62},
                 paper_bgcolor="#FFFFFF",
-                font={"family": "Arial, sans-serif", "color": "#012169", "size": 14},
+                plot_bgcolor="#FFFFFF",
+                font={"family": "Arial, sans-serif", "color": "#1E293B", "size": 12},
                 showlegend=False,
                 uirevision="hospitalflow-status",
             )
-            with st.container(border=True):
-                st.plotly_chart(
+            status_figure.update_xaxes(
+                title_text="Patients",
+                showgrid=True,
+                gridcolor="#E2E8F0",
+                zeroline=False,
+                tickfont={"size": 11},
+                nticks=5,
+            )
+            status_figure.update_yaxes(
+                autorange="reversed",
+                automargin=True,
+                showgrid=False,
+                tickfont={"size": 12},
+            )
+            with first_row[1]:
+                _render_chart_card(
+                    "Current patient status",
                     status_figure,
-                    width="stretch",
-                    key="status-distribution-chart",
-                    on_select="ignore",
+                    "status-distribution-chart",
                 )
         else:
-            with st.container(border=True):
-                st.info("No active patients are currently represented in analytics state.")
+            with first_row[1]:
+                st.info("No active patients are represented in analytics state.")
 
-    utilization_figure = _base_figure("Treatment bed utilization", "Utilization (%)")
+    second_row = st.columns(2, gap="small")
+    utilization_figure = _base_figure("Utilization (%)")
     utilization_figure.add_trace(
         go.Scatter(
             x=[row["simulated_at"] for row in data.trend],
@@ -516,18 +601,13 @@ def _render_operational_charts(data: DashboardData) -> None:
         )
     )
     with second_row[0]:
-        with st.container(border=True):
-            st.plotly_chart(
-                utilization_figure,
-                width="stretch",
-                key="bed-utilization-chart",
-                on_select="ignore",
-            )
+        _render_chart_card(
+            "Treatment bed utilization",
+            utilization_figure,
+            "bed-utilization-chart",
+        )
 
-    throughput_figure = _base_figure(
-        "Admissions versus discharges · trailing simulated hour",
-        "Visits",
-    )
+    throughput_figure = _base_figure("Visits")
     throughput_figure.add_trace(
         go.Scatter(
             x=[row["simulated_at"] for row in data.trend],
@@ -547,168 +627,220 @@ def _render_operational_charts(data: DashboardData) -> None:
         )
     )
     with second_row[1]:
-        with st.container(border=True):
-            st.plotly_chart(
-                throughput_figure,
-                width="stretch",
-                key="throughput-chart",
-                on_select="ignore",
-            )
+        _render_chart_card(
+            "Admissions vs discharges",
+            throughput_figure,
+            "throughput-chart",
+        )
 
 
 def _render_forecasts(data: DashboardData) -> None:
-    if data.forecast_history:
-        figure = _base_figure(
-            "Observed and forecast waiting time",
-            "Waiting time (simulated minutes)",
-            FORECAST_CHART_HEIGHT,
-        )
-        history_x = [
-            row["observed_at_simulated"] for row in data.forecast_history
-        ]
-        history_y = [
-            float(row["average_wait_minutes"]) for row in data.forecast_history
-        ]
-        figure.add_trace(
-            go.Scatter(
-                x=history_x,
-                y=history_y,
-                name="Observed wait",
-                mode="lines+markers",
-                line={"color": BLUE_PALETTE[0], "width": 2.5},
-                marker={"size": 5},
-            )
-        )
-        if data.forecasts:
-            origin = data.forecasts[0]["origin_simulated_at"]
-            matching_history = [
+    model_name = os.getenv("HOSPITALFLOW_FORECAST_MODEL_NAME", MODEL_NAME)
+    naive_model_name = model_name + "_naive"
+
+    def prediction(model: str, horizon: int) -> dict[str, Any] | None:
+        return next(
+            (
                 row
-                for row in data.forecast_history
-                if row["observed_at_simulated"] <= origin
-            ]
-            origin_value = (
-                float(matching_history[-1]["average_wait_minutes"])
-                if matching_history
-                else None
+                for row in data.forecasts
+                if row["model_name"] == model
+                and row["horizon_minutes"] == horizon
+            ),
+            None,
+        )
+
+    with st.container(border=True):
+        st.markdown(
+            '<div class="hf-chart-title">Observed and forecast waiting time</div>',
+            unsafe_allow_html=True,
+        )
+        prediction_columns = st.columns(2, gap="small")
+        for column, horizon in zip(prediction_columns, (15, 30)):
+            holt = prediction(model_name, horizon)
+            naive = prediction(naive_model_name, horizon)
+            holt_value = (
+                format_wait_minutes(holt["predicted_wait_minutes"])
+                if holt is not None
+                else "Unavailable"
             )
-            future_end = max(row["target_simulated_at"] for row in data.forecasts)
-            figure.add_vrect(
-                x0=origin,
-                x1=future_end,
-                fillcolor="#E8F1FA",
-                opacity=0.6,
-                line_width=0,
-                layer="below",
+            naive_value = (
+                format_wait_minutes(naive["predicted_wait_minutes"])
+                if naive is not None
+                else "Unavailable"
             )
-            figure.add_vline(
-                x=origin,
-                line_dash="dot",
-                line_color="#334A68",
-                annotation_text="Forecast origin",
-                annotation_position="top left",
-            )
-            model_name = os.getenv("HOSPITALFLOW_FORECAST_MODEL_NAME", MODEL_NAME)
-            for row in data.forecasts:
-                is_naive = row["model_name"] == model_name + "_naive"
-                color = {
-                    (False, 15): BLUE_PALETTE[2],
-                    (False, 30): BLUE_PALETTE[0],
-                    (True, 15): BLUE_PALETTE[3],
-                    (True, 30): BLUE_PALETTE[1],
-                }[(is_naive, row["horizon_minutes"])]
-                x_values = [origin, row["target_simulated_at"]]
-                y_values = [
-                    origin_value,
-                    float(row["predicted_wait_minutes"]),
-                ]
-                if origin_value is None:
-                    x_values = [row["target_simulated_at"]]
-                    y_values = [float(row["predicted_wait_minutes"])]
-                figure.add_trace(
-                    go.Scatter(
-                        x=x_values,
-                        y=y_values,
-                        name=(
-                            f"{'Naive' if is_naive else 'Holt'} · "
-                            f"+{row['horizon_minutes']} sim min"
-                        ),
-                        mode="lines+markers",
-                        line={
-                            "color": color,
-                            "width": 2.8,
-                            "dash": "dash" if is_naive else "solid",
-                        },
-                        marker={"size": 7},
-                    )
+            with column:
+                st.markdown(
+                    f"""
+                    <div class="hf-prediction">
+                      <div class="hf-prediction-label">+{horizon} simulated minutes</div>
+                      <div class="hf-prediction-value">{escape(holt_value)}</div>
+                      <div class="hf-prediction-baseline">Holt · Naive baseline {escape(naive_value)}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
                 )
-        with st.container(border=True):
+
+        if data.forecast_history:
+            figure = _base_figure(
+                "Waiting time (simulated minutes)",
+                FORECAST_CHART_HEIGHT,
+            )
+            history_x = [
+                row["observed_at_simulated"] for row in data.forecast_history
+            ]
+            history_y = [
+                float(row["average_wait_minutes"])
+                for row in data.forecast_history
+            ]
+            figure.add_trace(
+                go.Scatter(
+                    x=history_x,
+                    y=history_y,
+                    name="Observed",
+                    mode="lines+markers",
+                    line={"color": "#012169", "width": 2.6},
+                    marker={"size": 4},
+                )
+            )
+            if data.forecasts:
+                origin = data.forecasts[0]["origin_simulated_at"]
+                matching_history = [
+                    row
+                    for row in data.forecast_history
+                    if row["observed_at_simulated"] <= origin
+                ]
+                origin_value = (
+                    float(matching_history[-1]["average_wait_minutes"])
+                    if matching_history
+                    else None
+                )
+                forecast_rows = [
+                    row
+                    for row in data.forecasts
+                    if row["horizon_minutes"] in (15, 30)
+                ]
+                future_end = max(
+                    row["target_simulated_at"] for row in forecast_rows
+                )
+                figure.add_vrect(
+                    x0=origin,
+                    x1=future_end,
+                    fillcolor="#0577B1",
+                    opacity=0.08,
+                    line_width=0,
+                    layer="below",
+                )
+                figure.add_vline(
+                    x=origin,
+                    line_dash="dot",
+                    line_color="#64748B",
+                    line_width=1,
+                )
+                for name, model, color, dash in (
+                    ("Holt", model_name, "#00539B", "dash"),
+                    ("Naive baseline", naive_model_name, "#64748B", "dot"),
+                ):
+                    model_rows = sorted(
+                        (
+                            row
+                            for row in forecast_rows
+                            if row["model_name"] == model
+                        ),
+                        key=lambda row: row["target_simulated_at"],
+                    )
+                    if not model_rows:
+                        continue
+                    x_values = [row["target_simulated_at"] for row in model_rows]
+                    y_values = [
+                        float(row["predicted_wait_minutes"])
+                        for row in model_rows
+                    ]
+                    if origin_value is not None:
+                        x_values.insert(0, origin)
+                        y_values.insert(0, origin_value)
+                    figure.add_trace(
+                        go.Scatter(
+                            x=x_values,
+                            y=y_values,
+                            name=name,
+                            mode="lines+markers",
+                            line={"color": color, "width": 2.5, "dash": dash},
+                            marker={"size": 6},
+                        )
+                    )
+            figure.update_xaxes(title_text="Simulated time")
+            figure.update_layout(
+                legend={
+                    "orientation": "h",
+                    "y": 1.08,
+                    "yanchor": "bottom",
+                    "x": 0,
+                    "font": {"size": 11, "color": "#1E293B"},
+                },
+                margin={"l": 60, "r": 18, "t": 28, "b": 54},
+            )
             st.plotly_chart(
                 figure,
                 width="stretch",
                 key="wait-forecast-chart",
                 on_select="ignore",
             )
-    else:
-        with st.container(border=True):
+        else:
             st.info(
-                "Forecasts are unavailable until sufficient regularly spaced "
-                "waiting-time history has been persisted."
+                "Waiting-time observations will appear when forecast history is persisted."
             )
 
-    if data.evaluation:
-        evaluation_rows = [
-            {
-                "Horizon": f"+{row['horizon_minutes']} simulated min",
-                "Holt MAE (min)": (
-                    f"{float(row['holt_mae']):.2f}"
-                    if row["holt_mae"] is not None
-                    else "—"
-                ),
-                "Holt RMSE (min)": (
-                    f"{float(row['holt_rmse']):.2f}"
-                    if row["holt_rmse"] is not None
-                    else "—"
-                ),
-                "Naive MAE (min)": (
-                    f"{float(row['naive_mae']):.2f}"
-                    if row["naive_mae"] is not None
-                    else "—"
-                ),
-                "Naive RMSE (min)": (
-                    f"{float(row['naive_rmse']):.2f}"
-                    if row["naive_rmse"] is not None
-                    else "—"
-                ),
-                "MAE leader": _evaluation_leader(row, "mae"),
-                "RMSE leader": _evaluation_leader(row, "rmse"),
-                "Matched samples": row["sample_count"],
-            }
-            for row in data.evaluation
-        ]
-        with st.container(border=True):
-            st.markdown("**Live out-of-sample evaluation · lower error is better**")
+        if data.evaluation:
+            evaluation_rows = [
+                {
+                    "Horizon": f"+{row['horizon_minutes']} simulated min",
+                    "Holt MAE (min)": (
+                        f"{float(row['holt_mae']):.2f}"
+                        if row["holt_mae"] is not None
+                        else "—"
+                    ),
+                    "Holt RMSE (min)": (
+                        f"{float(row['holt_rmse']):.2f}"
+                        if row["holt_rmse"] is not None
+                        else "—"
+                    ),
+                    "Naive MAE (min)": (
+                        f"{float(row['naive_mae']):.2f}"
+                        if row["naive_mae"] is not None
+                        else "—"
+                    ),
+                    "Naive RMSE (min)": (
+                        f"{float(row['naive_rmse']):.2f}"
+                        if row["naive_rmse"] is not None
+                        else "—"
+                    ),
+                    "MAE lead": _evaluation_leader(row, "mae"),
+                    "RMSE lead": _evaluation_leader(row, "rmse"),
+                    "Matched n": row["sample_count"],
+                }
+                for row in data.evaluation
+            ]
+            interpretation = " · ".join(
+                f"+{row['horizon_minutes']} min: MAE {_evaluation_leader(row, 'mae')}, "
+                f"RMSE {_evaluation_leader(row, 'rmse')} (n={row['sample_count']})"
+                for row in data.evaluation
+            )
+            st.markdown(
+                f'<p class="hf-model-note">Live matched out-of-sample results · '
+                f'lower error is better · {escape(interpretation)}.</p>',
+                unsafe_allow_html=True,
+            )
             st.dataframe(
                 evaluation_rows,
                 hide_index=True,
                 width="stretch",
+                height=112,
                 key="forecast-evaluation-table",
             )
+        else:
             st.caption(
-                "Current leaders (lower is better): "
-                + " · ".join(
-                    f"+{row['horizon_minutes']} sim min — "
-                    f"MAE {_evaluation_leader(row, 'mae')}, "
-                    f"RMSE {_evaluation_leader(row, 'rmse')} "
-                    f"(n={row['sample_count']})"
-                    for row in data.evaluation
-                )
-                + ". Based on matched, completed out-of-sample predictions."
+                "Live model evaluation will appear when forecast targets have persisted observations."
             )
-    else:
-        st.info(
-            "Forecast evaluation will appear after at least one forecast target "
-            "has a persisted observation."
-        )
 
 
 def _evaluation_leader(row: dict[str, Any], metric: str) -> str:
@@ -722,34 +854,39 @@ def _evaluation_leader(row: dict[str, Any], metric: str) -> str:
 
 
 def _render_event_feed(data: DashboardData) -> None:
-    if not data.event_feed:
-        with st.container(border=True):
-            st.info("No raw events have been persisted yet.")
-        return
-    rows = [
-        {
-            "Patient ID": str(row["patient_id"])[:8],
-            "Triage": row["triage_level"],
-            "Transition": (
-                f"{row['previous_status'] or '—'} -> {row['current_status']}"
-            ),
-            "Simulated timestamp": _format_timestamp(
-                row["simulated_at"], "simulated"
-            ),
-            "Wait (sim min)": (
-                f"{float(row['wait_time_minutes']):.1f}"
-                if row["wait_time_minutes"] is not None
-                else "—"
-            ),
-        }
-        for row in data.event_feed
-    ]
     with st.container(border=True):
+        st.markdown(
+            '<div class="hf-chart-title">Recent synthetic patient events</div>',
+            unsafe_allow_html=True,
+        )
+        if not data.event_feed:
+            st.caption("No raw events have been persisted yet.")
+            return
+        rows = [
+            {
+                "Patient ID": format_patient_display_id(str(row["patient_id"])),
+                "Triage": row["triage_level"],
+                "Transition": (
+                    f"{STATUS_LABELS.get(row['previous_status'], row['previous_status'] or '—')} "
+                    f"→ {STATUS_LABELS.get(row['current_status'], row['current_status'])}"
+                ),
+                "Simulated time": _format_timestamp(
+                    row["simulated_at"], "simulated"
+                ),
+                "Received UTC": _format_timestamp(row["emitted_at_utc"], "UTC"),
+                "Wait (sim min)": (
+                    format_wait_minutes(row["wait_time_minutes"])
+                    if row["wait_time_minutes"] is not None
+                    else "—"
+                ),
+            }
+            for row in data.event_feed
+        ]
         st.dataframe(
             rows,
             hide_index=True,
             width="stretch",
-            height=310,
+            height=300,
             key="recent-event-feed",
         )
 
@@ -761,6 +898,7 @@ def _load_dashboard_section(section: DashboardSection) -> tuple[DashboardData, f
         data = load_dashboard_data(
             connection,
             model_name=os.getenv("HOSPITALFLOW_FORECAST_MODEL_NAME", MODEL_NAME),
+            trend_limit=180,
             section=section,
         )
     finally:
@@ -768,23 +906,64 @@ def _load_dashboard_section(section: DashboardSection) -> tuple[DashboardData, f
     return data, perf_counter() - started
 
 
-@st.fragment(run_every="3s")
-def _refresh_live_summary(
-    status_slot: Any,
-    kpi_slot: Any,
-    alert_slot: Any,
-) -> None:
+header = st.columns([5, 1.25, 1.35], gap="small")
+with header[0]:
+    st.markdown(
+        """
+        <div class="hf-brand">
+          <div class="hf-brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M2 12h5l2.2-6 4.1 12 2.4-7H22"
+                stroke="white" stroke-width="2" stroke-linecap="round"
+                stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <p class="hf-title">HospitalFlow</p>
+            <p class="hf-subtitle">Emergency department operations</p>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+with header[1]:
+    st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
+    header_status = st.empty()
+with header[2]:
+    st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
+    live_updates = st.toggle(
+        "Auto-refresh",
+        value=True,
+        key="live-updates-toggle",
+        help="Pause automatic refresh while exploring charts and tables.",
+    )
+
+def _report_refresh_timing(section: str, query_seconds: float, started: float) -> None:
+    render_seconds = perf_counter() - started
+    if query_seconds >= 1 or render_seconds >= 1:
+        LOGGER.warning(
+            "Slow dashboard %s refresh: query %.3fs; render %.3fs",
+            section,
+            query_seconds,
+            render_seconds,
+        )
+
+
+@st.fragment(run_every=3 if live_updates else None)
+def _refresh_overview() -> None:
     try:
         data, query_seconds = _load_dashboard_section("summary")
     except (psycopg.Error, ValueError):
-        LOGGER.exception("Dashboard summary refresh failed")
-        with status_slot:
-            _render_system_status(None, None, error="database")
-        with kpi_slot:
-            st.info("Executive metrics are temporarily unavailable.")
-        with alert_slot:
-            st.info("Operational alerts are temporarily unavailable.")
+        LOGGER.exception("Dashboard overview refresh failed")
+        _render_system_status(
+            None,
+            None,
+            error="database",
+            header_status=header_status,
+        )
+        st.caption("Live metrics are temporarily unavailable; no fallback values are shown.")
         return
+
     try:
         stale_after = int(os.getenv("HOSPITALFLOW_STALE_AFTER_SECONDS", "30"))
         latest = data.latest_snapshot
@@ -795,109 +974,73 @@ def _refresh_live_summary(
         )
     except ValueError:
         LOGGER.exception("Dashboard freshness configuration is invalid")
-        st.error("Dashboard freshness configuration is invalid.")
+        _render_system_status(
+            None,
+            None,
+            error="database",
+            header_status=header_status,
+        )
+        st.caption("Dashboard freshness configuration is invalid.")
         return
+
     render_started = perf_counter()
-    with status_slot:
-        _render_system_status(data, freshness, query_seconds)
-    with kpi_slot:
-        _render_kpis(data)
-    with alert_slot:
-        _render_alerts(data)
-    LOGGER.info(
-        "Dashboard summary query %.3fs; render %.3fs",
-        query_seconds,
-        perf_counter() - render_started,
-    )
+    _render_system_status(data, freshness, header_status=header_status)
+    st.subheader("Key metrics")
+    _render_kpis(data)
+    _render_alerts(data)
+    _report_refresh_timing("overview", query_seconds, render_started)
 
 
-@st.fragment(run_every="9s")
-def _refresh_operational_charts(chart_slot: Any) -> None:
+@st.fragment(run_every=90 if live_updates else None)
+def _refresh_operations() -> None:
     try:
         data, query_seconds = _load_dashboard_section("operations")
     except (psycopg.Error, ValueError):
-        LOGGER.exception("Operational charts refresh failed")
-        with chart_slot:
-            st.error("Operational charts are temporarily unavailable.")
+        LOGGER.exception("Dashboard operations refresh failed")
+        st.error("Operational analytics are temporarily unavailable.")
         return
+
     render_started = perf_counter()
-    with chart_slot:
-        _render_operational_charts(data)
-        render_seconds = perf_counter() - render_started
-        st.caption(
-            f"Operational charts refreshed · query {query_seconds:.2f}s · "
-            f"render {render_seconds:.2f}s"
-        )
-    LOGGER.info(
-        "Operational charts query %.3fs; render %.3fs",
-        query_seconds,
-        render_seconds,
-    )
+    st.subheader("Operational analytics")
+    _render_operational_charts(data)
+    _report_refresh_timing("operations", query_seconds, render_started)
 
 
-@st.fragment(run_every="12s")
-def _refresh_forecasts(forecast_slot: Any) -> None:
+@st.fragment(run_every=90 if live_updates else None)
+def _refresh_forecasts() -> None:
     try:
         data, query_seconds = _load_dashboard_section("forecasts")
     except (psycopg.Error, ValueError):
-        LOGGER.exception("Predictive analytics refresh failed")
-        with forecast_slot:
-            st.error("Forecasts and evaluation are temporarily unavailable.")
+        LOGGER.exception("Dashboard forecast refresh failed")
+        st.error("Persisted forecast results are temporarily unavailable.")
         return
+
     render_started = perf_counter()
-    with forecast_slot:
-        _render_forecasts(data)
-        render_seconds = perf_counter() - render_started
-        st.caption(
-            f"Forecasts refreshed · query {query_seconds:.2f}s · "
-            f"render {render_seconds:.2f}s"
-        )
-    LOGGER.info(
-        "Forecasts query %.3fs; render %.3fs",
-        query_seconds,
-        render_seconds,
+    st.subheader("Predictive analytics")
+    st.caption(
+        "Forecasts use persisted model results; historical and target times are simulated."
     )
+    _render_forecasts(data)
+    _report_refresh_timing("forecasts", query_seconds, render_started)
 
 
-@st.fragment(run_every="5s")
-def _refresh_event_feed(event_slot: Any) -> None:
+@st.fragment(run_every=5 if live_updates else None)
+def _refresh_events() -> None:
     try:
         data, query_seconds = _load_dashboard_section("events")
     except (psycopg.Error, ValueError):
-        LOGGER.exception("Patient event feed refresh failed")
-        with event_slot:
-            st.error("The recent patient event feed is temporarily unavailable.")
+        LOGGER.exception("Dashboard event feed refresh failed")
+        st.error("Recent patient events are temporarily unavailable.")
         return
+
     render_started = perf_counter()
-    with event_slot:
-        _render_event_feed(data)
-        render_seconds = perf_counter() - render_started
-    LOGGER.info(
-        "Event feed query %.3fs; render %.3fs",
-        query_seconds,
-        render_seconds,
-    )
+    _render_event_feed(data)
+    _report_refresh_timing("events", query_seconds, render_started)
 
 
-status_slot = st.container()
-st.subheader("Executive overview")
-summary_slot = st.container()
-st.subheader("Operational alerts")
-alerts_slot = st.container()
-st.subheader("Operational analytics")
-charts_slot = st.container()
-st.subheader("Predictive analytics")
-st.caption(
-    "Forecasts use persisted five-minute simulated-time observations. "
-    "Evaluation compares matched, completed out-of-sample predictions."
-)
-forecasts_slot = st.container()
-st.subheader("Recent synthetic patient events")
-st.caption("Patient IDs are shortened for display; stored identifiers are unchanged.")
-event_slot = st.container()
-_refresh_live_summary(status_slot, summary_slot, alerts_slot)
-_refresh_operational_charts(charts_slot)
-_refresh_forecasts(forecasts_slot)
-_refresh_event_feed(event_slot)
+_refresh_overview()
+_refresh_operations()
+_refresh_forecasts()
+_refresh_events()
 st.divider()
-st.caption("Apache Kafka · PostgreSQL · Streamlit | Synthetic simulation for academic use.")
+st.caption("Apache Kafka · PostgreSQL · Streamlit")

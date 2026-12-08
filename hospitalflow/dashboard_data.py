@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -14,7 +15,9 @@ ACTIVE_STATUSES = ("ARRIVED", "TRIAGED", "WAITING", "IN_TREATMENT")
 TREND_LIMIT = 360
 FORECAST_HISTORY_LIMIT = 120
 EVENT_FEED_LIMIT = 30
-DashboardSection = Literal["all", "summary", "operations", "forecasts", "events"]
+DashboardSection = Literal[
+    "all", "summary", "live", "operations", "forecasts", "events"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +35,24 @@ class DashboardData:
     forecasts: list[dict[str, Any]]
     evaluation: list[dict[str, Any]]
     event_feed: list[dict[str, Any]]
+
+
+def format_patient_display_id(patient_id: str) -> str:
+    digest = hashlib.blake2s(patient_id.encode("utf-8"), digest_size=6).hexdigest()
+    return f"PT-{digest.upper()}"
+
+
+def format_wait_minutes(value: Any) -> str:
+    if value is None:
+        return "—"
+    minutes = float(value)
+    if minutes < 0:
+        return "Unavailable"
+    tenths = round(minutes * 10)
+    if tenths < 600:
+        return f"{tenths / 10:,.1f} min"
+    hours, remaining_tenths = divmod(tenths, 600)
+    return f"{hours:,}h {remaining_tenths / 10:04.1f}m"
 
 
 def classify_freshness(
@@ -97,7 +118,7 @@ def load_dashboard_data(
 
     with connection.transaction():
         connection.execute("SET TRANSACTION READ ONLY")
-        if section in ("all", "summary"):
+        if section in ("all", "summary", "live"):
             latest_rows = _fetch_all(
                 connection,
                 """
@@ -175,7 +196,7 @@ def load_dashboard_data(
                 (model_name, forecast_history_limit),
             )
 
-        if section in ("all", "summary", "forecasts"):
+        if section in ("all", "summary", "live", "forecasts"):
             forecasts = _fetch_all(
                 connection,
                 """
@@ -248,7 +269,7 @@ def load_dashboard_data(
                 (model_name, naive_model_name),
             )
 
-        if section in ("all", "events"):
+        if section in ("all", "live", "events"):
             event_feed = _fetch_all(
                 connection,
                 """

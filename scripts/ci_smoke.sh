@@ -5,7 +5,9 @@ readonly REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly PROJECT_NAME="hospitalflow-ci-${GITHUB_RUN_ID:-local-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 readonly APP_IMAGE="${HOSPITALFLOW_APP_IMAGE:-hospitalflow-app:phase1}"
 readonly POSTGRES_PASSWORD="hospitalflow-ci-only-password"
-readonly READY_TIMEOUT_SECONDS=240
+readonly DASHBOARD_DB_USER="hospitalflow_dashboard_ci"
+readonly DASHBOARD_DB_PASSWORD="hospitalflow-ci-dashboard-password"
+readonly READY_TIMEOUT_SECONDS=360
 readonly DATA_TIMEOUT_SECONDS=180
 readonly FORECAST_TIMEOUT_SECONDS=30
 
@@ -15,6 +17,7 @@ export KAFKA_TOPIC=hospital-patient-events
 export POSTGRES_DB=hospitalflow
 export POSTGRES_USER=hospitalflow
 export POSTGRES_PASSWORD
+export DASHBOARD_DB_USER DASHBOARD_DB_PASSWORD
 export KAFKA_GROUP_ID=hospital-storage
 export KAFKA_ANALYTICS_GROUP_ID=hospital-analytics
 export HOSPITALFLOW_SCENARIO=normal
@@ -99,6 +102,15 @@ fi
 
 "${compose[@]}" exec --no-TTY dashboard \
     python -m pytest -q tests/integration/test_migrations.py
+
+"${compose[@]}" exec --no-TTY \
+    --env "DASHBOARD_DB_USER=${DASHBOARD_DB_USER}" \
+    --env "DASHBOARD_DB_PASSWORD=${DASHBOARD_DB_PASSWORD}" \
+    dashboard python -m hospitalflow.dashboard_role
+"${compose[@]}" exec --no-TTY \
+    --env "DASHBOARD_DB_USER=${DASHBOARD_DB_USER}" \
+    --env "DASHBOARD_DB_PASSWORD=${DASHBOARD_DB_PASSWORD}" \
+    dashboard python -m pytest -q tests/integration/test_dashboard_role.py
 
 deadline=$((SECONDS + DATA_TIMEOUT_SECONDS))
 matching_events=0

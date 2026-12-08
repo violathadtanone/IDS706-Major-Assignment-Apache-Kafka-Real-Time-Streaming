@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 import psycopg
 
@@ -21,13 +23,15 @@ class StorageSettings:
     postgres_db: str
     postgres_user: str
     postgres_password: str
+    postgres_sslmode: str | None = None
+    postgres_sslrootcert: str | None = None
 
     @classmethod
     def from_env(cls, group_id_default: str = "hospital-storage") -> StorageSettings:
         password = os.getenv("POSTGRES_PASSWORD")
         if not password:
             raise ValueError("POSTGRES_PASSWORD must be set")
-        return cls(
+        settings = cls(
             bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092"),
             topic=os.getenv("KAFKA_TOPIC", "hospital-patient-events"),
             group_id=os.getenv("KAFKA_GROUP_ID", group_id_default),
@@ -36,17 +40,69 @@ class StorageSettings:
             postgres_db=os.getenv("POSTGRES_DB", "hospitalflow"),
             postgres_user=os.getenv("POSTGRES_USER", "hospitalflow"),
             postgres_password=password,
+            postgres_sslmode=os.getenv("POSTGRES_SSLMODE") or None,
+            postgres_sslrootcert=os.getenv("POSTGRES_SSLROOTCERT") or None,
+        )
+        _validate_ssl_settings(settings)
+        return settings
+
+
+_VERIFIED_SSL_MODES = {"verify-ca", "verify-full"}
+_ALLOWED_SSL_MODES = {
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    *_VERIFIED_SSL_MODES,
+}
+
+
+def _validate_ssl_settings(settings: StorageSettings) -> None:
+    mode = settings.postgres_sslmode
+    root_certificate = settings.postgres_sslrootcert
+    if mode is not None and mode not in _ALLOWED_SSL_MODES:
+        raise ValueError(
+            "POSTGRES_SSLMODE must be one of: "
+            + ", ".join(sorted(_ALLOWED_SSL_MODES))
+        )
+    if mode in _VERIFIED_SSL_MODES and not root_certificate:
+        raise ValueError(
+            "POSTGRES_SSLROOTCERT is required when POSTGRES_SSLMODE verifies certificates"
+        )
+    if root_certificate and mode not in _VERIFIED_SSL_MODES:
+        raise ValueError(
+            "POSTGRES_SSLROOTCERT requires POSTGRES_SSLMODE=verify-ca or verify-full"
         )
 
 
 def connect_database(settings: StorageSettings) -> psycopg.Connection:
-    return psycopg.connect(
-        host=settings.postgres_host,
-        port=settings.postgres_port,
-        dbname=settings.postgres_db,
-        user=settings.postgres_user,
-        password=settings.postgres_password,
-    )
+    _validate_ssl_settings(settings)
+    parameters: dict[str, object] = {
+        "host": settings.postgres_host,
+        "port": settings.postgres_port,
+        "dbname": settings.postgres_db,
+        "user": settings.postgres_user,
+        "password": settings.postgres_password,
+    }
+    if settings.postgres_sslmode is not None:
+        parameters["sslmode"] = settings.postgres_sslmode
+    root_certificate = settings.postgres_sslrootcert
+    if root_certificate and root_certificate.lstrip().startswith(
+        "-----BEGIN CERTIFICATE-----"
+    ):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii") as cert_file:
+            cert_file.write(root_certificate)
+            cert_file.flush()
+            parameters["sslrootcert"] = cert_file.name
+            return psycopg.connect(**parameters)
+    if root_certificate:
+        cert_path = Path(root_certificate)
+        if not cert_path.is_file():
+            raise ValueError(
+                "POSTGRES_SSLROOTCERT must be a readable certificate file or PEM certificate"
+            )
+        parameters["sslrootcert"] = str(cert_path)
+    return psycopg.connect(**parameters)
 
 
 def persist_raw_event(

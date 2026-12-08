@@ -118,10 +118,12 @@ jobs:
           remote="${DEPLOY_USER}@${DEPLOY_HOST}"
           ssh "${ssh_options[@]}" "$remote" \
             "mkdir -p '${staging_dir}/db/init' '${staging_dir}/scripts'"
-          scp "${ssh_options[@]}" compose.production.yml Caddyfile \
+          scp "${ssh_options[@]}" compose.production.yml \
             "$remote:${staging_dir}/"
           scp "${ssh_options[@]}" db/init/001_schema.sql \
             "$remote:${staging_dir}/db/init/"
+          scp "${ssh_options[@]}" db/postgres_hba.conf \
+            "$remote:${staging_dir}/db/"
           scp "${ssh_options[@]}" scripts/deploy_remote.sh \
             scripts/verify_deployment.sh "$remote:${staging_dir}/scripts/"
           ssh "${ssh_options[@]}" "$remote" \

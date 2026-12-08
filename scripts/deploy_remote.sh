@@ -17,8 +17,8 @@ if [[ ! "$staging_dir" =~ ^/opt/hospitalflow/incoming/[0-9a-f]{40}-[0-9]+-[0-9]+
 fi
 for required_file in \
     "${staging_dir}/compose.production.yml" \
-    "${staging_dir}/Caddyfile" \
     "${staging_dir}/db/init/001_schema.sql" \
+    "${staging_dir}/db/postgres_hba.conf" \
     "${staging_dir}/scripts/deploy_remote.sh" \
     "${staging_dir}/scripts/verify_deployment.sh"; do
     if [[ ! -f "$required_file" ]]; then
@@ -64,11 +64,14 @@ elif [[ -f .deploy-image ]]; then
     if [[ "$legacy_image" =~ ^(ghcr\.io/[a-z0-9._/-]+):([0-9a-f]{40})$ ]] \
         && [[ "$legacy_image" == "$current_image" ]]; then
         legacy_release_dir="${RELEASES_ROOT}/legacy-${BASH_REMATCH[2]}"
-        if [[ -f compose.production.yml && -f Caddyfile && -f db/init/001_schema.sql \
+        if [[ -f compose.production.yml && -f db/init/001_schema.sql \
             && -f scripts/deploy_remote.sh && -f scripts/verify_deployment.sh ]]; then
             mkdir -p "${legacy_release_dir}/db/init"
             mkdir -p "${legacy_release_dir}/scripts"
-            cp -p compose.production.yml Caddyfile "${legacy_release_dir}/"
+            cp -p compose.production.yml "${legacy_release_dir}/"
+            if [[ -f Caddyfile ]]; then
+                cp -p Caddyfile "${legacy_release_dir}/"
+            fi
             cp -p db/init/001_schema.sql "${legacy_release_dir}/db/init/"
             cp -p scripts/deploy_remote.sh scripts/verify_deployment.sh \
                 "${legacy_release_dir}/scripts/"
@@ -82,7 +85,6 @@ if [[ ! "$previous_image" =~ ^ghcr\.io/[a-z0-9._/-]+:[0-9a-f]{40}$ ]] \
     || [[ "$previous_image" != "$current_image" ]] \
     || [[ ! "$previous_release_dir" =~ ^/opt/hospitalflow/releases/(legacy-[0-9a-f]{40}|[0-9a-f]{40}-[0-9]+-[0-9]+)$ ]] \
     || [[ ! -f "${previous_release_dir}/compose.production.yml" ]] \
-    || [[ ! -f "${previous_release_dir}/Caddyfile" ]] \
     || [[ ! -f "${previous_release_dir}/db/init/001_schema.sql" ]] \
     || [[ ! -f "${previous_release_dir}/scripts/verify_deployment.sh" ]]; then
     previous_image=""
@@ -124,7 +126,6 @@ rollback() {
             "${previous_compose[@]}" pull
         fi
         "${previous_compose[@]}" up -d --remove-orphans
-        "${previous_compose[@]}" up -d --force-recreate caddy
         HOSPITALFLOW_RELEASE_DIR="$previous_release_dir" \
             bash "${previous_release_dir}/scripts/verify_deployment.sh"
     elif (( status != 0 )); then
@@ -136,7 +137,6 @@ trap rollback ERR
 
 "${compose[@]}" pull
 "${compose[@]}" up -d --remove-orphans
-"${compose[@]}" up -d --force-recreate caddy
 HOSPITALFLOW_RELEASE_DIR="$release_dir" \
     bash "${release_dir}/scripts/verify_deployment.sh"
 

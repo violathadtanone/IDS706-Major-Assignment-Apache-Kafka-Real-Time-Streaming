@@ -10,12 +10,6 @@ if [[ ! "$release_dir" =~ ^/opt/hospitalflow/releases/(legacy-[0-9a-f]{40}|[0-9a
 fi
 
 cd "$APP_ROOT"
-domain="$(sed -n 's/^CADDY_DOMAIN=//p' "$ENV_FILE" | head -n 1)"
-if [[ -z "$domain" ]]; then
-    echo "CADDY_DOMAIN is missing from /opt/hospitalflow/.env" >&2
-    exit 1
-fi
-
 compose=(
     docker compose
     --env-file "$ENV_FILE"
@@ -23,16 +17,46 @@ compose=(
     -f "${release_dir}/compose.production.yml"
 )
 
-curl --fail --silent --show-error --retry 30 --retry-delay 3 \
-    --retry-connrefused --max-time 10 "https://${domain}/_stcore/health" >/dev/null
-curl --fail --silent --show-error --max-time 10 "https://${domain}/" >/dev/null
-
-for service in simulator storage analytics dashboard; do
-    if [[ -z "$("${compose[@]}" ps --status running --quiet "$service")" ]]; then
-        echo "Deployment worker or dashboard is not running: $service" >&2
+for service in postgres kafka; do
+    container_id="$("${compose[@]}" ps --quiet "$service")"
+    if [[ -z "$container_id" ]] \
+        || [[ "$(docker inspect --format '{{.State.Health.Status}}' "$container_id")" != "healthy" ]]; then
+        echo "Deployment infrastructure service is not healthy: $service" >&2
         exit 1
     fi
 done
+
+for service in simulator storage analytics; do
+    if [[ -z "$("${compose[@]}" ps --status running --quiet "$service")" ]]; then
+        echo "Deployment worker is not running: $service" >&2
+        exit 1
+    fi
+done
+
+for group in \
+    "$(sed -n 's/^KAFKA_GROUP_ID=//p' "$ENV_FILE" | head -n 1)" \
+    "$(sed -n 's/^KAFKA_ANALYTICS_GROUP_ID=//p' "$ENV_FILE" | head -n 1)"; do
+    group_state="$(
+        "${compose[@]}" exec --no-TTY kafka \
+            /opt/kafka/bin/kafka-consumer-groups.sh \
+            --bootstrap-server kafka:9092 --describe --group "$group" --state
+    )"
+    if ! grep -Eq "^${group}[[:space:]].*Stable[[:space:]]+[1-9][0-9]*([[:space:]]|$)" \
+        <<<"$group_state"; then
+        echo "Kafka consumer group is not stable with an active member: $group" >&2
+        printf '%s\n' "$group_state" >&2
+        exit 1
+    fi
+done
+
+ssl_enabled="$(
+    "${compose[@]}" exec --no-TTY postgres \
+        sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "SHOW ssl"'
+)"
+if [[ "$ssl_enabled" != "on" ]]; then
+    echo "PostgreSQL TLS is not enabled" >&2
+    exit 1
+fi
 
 freshness_sql="
 SELECT (
@@ -57,7 +81,7 @@ freshness="f"
 while (( SECONDS < deadline )); do
     freshness="$(
         "${compose[@]}" exec --no-TTY postgres \
-            sh -ec 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "$1"' \
+            sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "$1"' \
             sh "$freshness_sql" 2>/dev/null || true
     )"
     freshness="${freshness//[[:space:]]/}"
@@ -72,4 +96,4 @@ if [[ "$freshness" != "t" ]]; then
 fi
 
 "${compose[@]}" ps
-echo "Deployment verification passed: HTTPS dashboard, running workers, and recent persisted pipeline data."
+echo "Deployment verification passed: healthy Kafka/PostgreSQL, active workers and consumer groups, PostgreSQL TLS, and fresh persisted pipeline data."

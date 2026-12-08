@@ -67,6 +67,18 @@ services:
   postgres:
     image: postgres:17.12
     restart: unless-stopped
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        install -o postgres -g postgres -m 0644 /run/tls-input/server.crt /run/postgresql/tls/server.crt
+        install -o postgres -g postgres -m 0600 /run/tls-input/server.key /run/postgresql/tls/server.key
+        exec /usr/local/bin/docker-entrypoint.sh postgres \
+          -c listen_addresses='*' \
+          -c ssl=on \
+          -c ssl_min_protocol_version=TLSv1.2 \
+          -c ssl_cert_file=/run/postgresql/tls/server.crt \
+          -c ssl_key_file=/run/postgresql/tls/server.key \
+          -c hba_file=/etc/postgresql/pg_hba.conf
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
       POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
@@ -74,8 +86,16 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ${POSTGRES_SSL_CERT_FILE:?Set POSTGRES_SSL_CERT_FILE}:/run/tls-input/server.crt:ro
+      - ${POSTGRES_SSL_KEY_FILE:?Set POSTGRES_SSL_KEY_FILE}:/run/tls-input/server.key:ro
+      - ./db/postgres_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    tmpfs:
+      - /run/postgresql/tls
     networks:
       - backend
+      - postgres_ingress
+    ports:
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PUBLISHED_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
@@ -99,6 +119,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
       POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_SSLMODE: require
     volumes:
       - simulator_data:/data
     networks:
@@ -111,6 +132,8 @@ services:
       postgres:
         condition: service_healthy
       migrate:
+        condition: service_completed_successfully
+      dashboard-role:
         condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 35s
@@ -127,6 +150,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
       POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_SSLMODE: require
     networks:
       - backend
     depends_on:
@@ -137,6 +161,8 @@ services:
       postgres:
         condition: service_healthy
       migrate:
+        condition: service_completed_successfully
+      dashboard-role:
         condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 35s
@@ -153,6 +179,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
       POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_SSLMODE: require
       HOSPITALFLOW_BED_CAPACITY: ${HOSPITALFLOW_BED_CAPACITY:-6}
       HOSPITALFLOW_ROLLING_WINDOW_MINUTES: ${HOSPITALFLOW_ROLLING_WINDOW_MINUTES:-60}
       HOSPITALFLOW_CONGESTION_THRESHOLD: ${HOSPITALFLOW_CONGESTION_THRESHOLD:-}
@@ -179,47 +206,10 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    restart: unless-stopped
-    stop_grace_period: 35s
-
-  dashboard:
-    image: ${APP_IMAGE:?Set APP_IMAGE to an immutable GHCR tag}
-    entrypoint:
-      - streamlit
-      - run
-      - app/dashboard.py
-      - --server.address=0.0.0.0
-      - --server.port=8501
-      - --browser.gatherUsageStats=false
-    environment:
-      PYTHONPATH: /app
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: "5432"
-      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
-      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
-      HOSPITALFLOW_ROLLING_WINDOW_MINUTES: ${HOSPITALFLOW_ROLLING_WINDOW_MINUTES:-60}
-      HOSPITALFLOW_FORECAST_MODEL_NAME: ${HOSPITALFLOW_FORECAST_MODEL_NAME:-holt_linear_wait_v1}
-      HOSPITALFLOW_STALE_AFTER_SECONDS: ${HOSPITALFLOW_STALE_AFTER_SECONDS:-30}
-    networks:
-      - backend
-      - ingress
-    depends_on:
-      postgres:
-        condition: service_healthy
-      migrate:
+      dashboard-role:
         condition: service_completed_successfully
     restart: unless-stopped
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"
-      interval: 15s
-      timeout: 5s
-      retries: 12
-      start_period: 30s
+    stop_grace_period: 35s
 
   migrate:
     image: ${APP_IMAGE:?Set APP_IMAGE to an immutable GHCR tag}
@@ -231,41 +221,40 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
       POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_SSLMODE: require
     networks:
       - backend
     depends_on:
       postgres:
         condition: service_healthy
 
-  caddy:
-    image: caddy:2.10-alpine
-    restart: unless-stopped
+  dashboard-role:
+    image: ${APP_IMAGE:?Set APP_IMAGE to an immutable GHCR tag}
+    entrypoint: ["python", "-m", "hospitalflow.dashboard_role"]
+    profiles: ["ops"]
     environment:
-      CADDY_DOMAIN: ${CADDY_DOMAIN:?Set CADDY_DOMAIN}
-      CADDY_EMAIL: ${CADDY_EMAIL:?Set CADDY_EMAIL}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    networks:
-      - ingress
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-hospitalflow}
+      POSTGRES_USER: ${POSTGRES_USER:-hospitalflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_SSLMODE: require
+      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-hospitalflow_dashboard}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?Set DASHBOARD_DB_PASSWORD}
     depends_on:
-      dashboard:
+      postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - backend
 
 volumes:
   kafka_data:
   postgres_data:
   simulator_data:
-  caddy_data:
-  caddy_config:
 
 networks:
   backend:
     internal: true
-  ingress:
-    driver: bridge
+  postgres_ingress: {}

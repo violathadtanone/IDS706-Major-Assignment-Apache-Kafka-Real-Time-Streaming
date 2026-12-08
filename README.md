@@ -21,7 +21,7 @@ All patient records are synthetically generated. No real patient information, ex
 
 ### Live Dashboard
 
-https://hospitalflow-viola.streamlit.app/
+Dashboard URL: https://hospitalflow-viola.streamlit.app/
 
 ---
 
@@ -469,10 +469,7 @@ The Streamlit dashboard provides a centralized view of emergency department oper
 It does not consume Kafka events directly.
 
 ### Dashboard Preview
-
-<!-- PLACEHOLDER: Insert a screenshot of the verified public dashboard. -->
-
-<!-- ![HospitalFlow Dashboard](docs/images/hospitalflow-dashboard.png) -->
+[HospitalFlow Dashboard](docs/images/interface.png)
 
 ### Dashboard Features
 

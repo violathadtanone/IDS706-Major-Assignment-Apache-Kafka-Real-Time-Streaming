@@ -39,7 +39,7 @@ IDS706-Major-Assignment-Apache-Kafka-Real-Time-Streaming
 └── README.md
 ```
 
-## Setup and Execution
+## Setup Instructions
 
 **Prerequisites:** Git, Docker Desktop or Docker Engine with Docker Compose, and approximately 4 GB of available memory.
 

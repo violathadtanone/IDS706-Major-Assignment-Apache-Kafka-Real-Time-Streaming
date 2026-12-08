@@ -14,6 +14,14 @@ MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "db" / "migrations"
 def apply_migrations(
     connection: Any, migrations_dir: Path = MIGRATIONS_DIR
 ) -> list[str]:
+    if not migrations_dir.is_dir():
+        raise FileNotFoundError(
+            f"Database migrations directory not found: {migrations_dir}"
+        )
+    migration_files = sorted(migrations_dir.glob("*.sql"))
+    if not migration_files:
+        raise RuntimeError(f"No SQL database migrations found in {migrations_dir}")
+
     with connection.transaction():
         connection.execute(
             """
@@ -25,7 +33,7 @@ def apply_migrations(
         )
 
     applied: list[str] = []
-    for path in sorted(migrations_dir.glob("*.sql")):
+    for path in migration_files:
         version = path.stem
         exists = connection.execute(
             "SELECT 1 FROM schema_migrations WHERE version = %s",

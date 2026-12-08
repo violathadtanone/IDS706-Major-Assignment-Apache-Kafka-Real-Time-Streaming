@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 readonly REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-readonly PROJECT_NAME="hospitalflow-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+readonly PROJECT_NAME="hospitalflow-ci-${GITHUB_RUN_ID:-local-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 readonly POSTGRES_PASSWORD="hospitalflow-ci-only-password"
 readonly READY_TIMEOUT_SECONDS=240
 readonly DATA_TIMEOUT_SECONDS=180
@@ -15,7 +15,7 @@ export POSTGRES_PASSWORD
 export KAFKA_GROUP_ID=hospital-storage
 export KAFKA_ANALYTICS_GROUP_ID=hospital-analytics
 export HOSPITALFLOW_SCENARIO=normal
-export HOSPITALFLOW_SIMULATION_SPEED=60
+export HOSPITALFLOW_SIMULATION_SPEED=30
 export DASHBOARD_BIND_ADDRESS=127.0.0.1
 export DASHBOARD_PORT=18501
 
@@ -24,6 +24,11 @@ compose=(
     --project-name "$PROJECT_NAME"
     --project-directory "$REPO_ROOT"
     --file "$REPO_ROOT/docker-compose.yml"
+    --profile simulator
+    --profile storage
+    --profile analytics
+    --profile dashboard
+    --profile ops
 )
 
 cleanup() {
@@ -41,15 +46,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+docker run --rm --entrypoint python hospitalflow-app:phase1 -c '
+from hospitalflow.migrations import MIGRATIONS_DIR
+
+expected = {"002_analytics_forecasting", "003_bounded_retention"}
+found = {path.stem for path in MIGRATIONS_DIR.glob("*.sql")}
+missing = expected - found
+if missing:
+    raise SystemExit(
+        f"Expected migration files were not discoverable in the image at "
+        f"{MIGRATIONS_DIR}: {sorted(missing)}"
+    )
+print(f"Discovered database migrations in the image: {sorted(found)}")
+'
+
 echo "Starting isolated HospitalFlow smoke-test stack: $PROJECT_NAME"
 timeout --signal=TERM --kill-after=10s "$READY_TIMEOUT_SECONDS" \
-    "${compose[@]}" \
-    --profile simulator \
-    --profile storage \
-    --profile analytics \
-    --profile dashboard \
-    --profile ops \
-    up --detach --no-build
+    "${compose[@]}" up --detach --no-build
 
 topic_description="$(
     "${compose[@]}" exec --no-TTY kafka \

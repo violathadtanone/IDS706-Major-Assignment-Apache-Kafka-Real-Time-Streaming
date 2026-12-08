@@ -49,8 +49,28 @@ jobs:
       - name: Build and publish immutable image
         shell: bash
         run: |
-          docker build --tag "$IMAGE" .
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --tag hospitalflow-app:phase1 \
+            --tag "$IMAGE" .
+        env:
+          IMAGE: ${{ steps.image.outputs.value }}
+      - name: Run isolated startup smoke test
+        run: bash scripts/ci_smoke.sh
+      - name: Log in to GitHub Container Registry
+        shell: bash
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io \
+            --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify immutable image
+        shell: bash
+        run: |
           docker push "$IMAGE"
+          docker pull "$IMAGE"
+          source_label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$IMAGE")"
+          test "$source_label" = "https://github.com/${GITHUB_REPOSITORY}"
         env:
           IMAGE: ${{ steps.image.outputs.value }}
 
@@ -87,10 +107,15 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           IMAGE: ${{ needs.publish.outputs.image }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           key_file="$RUNNER_TEMP/hospitalflow_deploy_key"
           known_hosts_file="$RUNNER_TEMP/hospitalflow_known_hosts"
+          release_id="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          staging_dir="/opt/hospitalflow/incoming/${release_id}"
           umask 077
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$key_file"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$known_hosts_file"
@@ -98,12 +123,12 @@ jobs:
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts_file")
           remote="${DEPLOY_USER}@${DEPLOY_HOST}"
           ssh "${ssh_options[@]}" "$remote" \
-            "mkdir -p /opt/hospitalflow/scripts /opt/hospitalflow/db/init"
+            "mkdir -p '${staging_dir}/db/init' '${staging_dir}/scripts'"
           scp "${ssh_options[@]}" compose.production.yml Caddyfile \
-            "$remote:/opt/hospitalflow/"
+            "$remote:${staging_dir}/"
           scp "${ssh_options[@]}" db/init/001_schema.sql \
-            "$remote:/opt/hospitalflow/db/init/"
+            "$remote:${staging_dir}/db/init/"
           scp "${ssh_options[@]}" scripts/deploy_remote.sh \
-            scripts/verify_deployment.sh "$remote:/opt/hospitalflow/scripts/"
+            scripts/verify_deployment.sh "$remote:${staging_dir}/scripts/"
           ssh "${ssh_options[@]}" "$remote" \
-            "HOSPITALFLOW_IMAGE='$IMAGE' bash /opt/hospitalflow/scripts/deploy_remote.sh"
+            "HOSPITALFLOW_IMAGE='$IMAGE' HOSPITALFLOW_STAGING_DIR='$staging_dir' bash '${staging_dir}/scripts/deploy_remote.sh'"

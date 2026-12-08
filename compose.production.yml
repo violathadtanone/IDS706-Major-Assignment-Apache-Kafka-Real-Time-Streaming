@@ -35,6 +35,35 @@ services:
       retries: 12
       start_period: 30s
 
+  topic-init:
+    image: apache/kafka:4.4.0
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1; do
+          sleep 2
+        done
+        /opt/kafka/bin/kafka-topics.sh \
+          --bootstrap-server kafka:9092 \
+          --create --if-not-exists \
+          --topic "$${KAFKA_TOPIC}" \
+          --partitions 1 \
+          --replication-factor 1
+        description="$$(/opt/kafka/bin/kafka-topics.sh \
+          --bootstrap-server kafka:9092 \
+          --describe --topic "$${KAFKA_TOPIC}")"
+        if [[ ! "$$description" =~ PartitionCount:[[:space:]]1([[:space:]]|$$) ]]; then
+          echo "Kafka topic $${KAFKA_TOPIC} must have exactly one partition" >&2
+          exit 1
+        fi
+    environment:
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-hospital-patient-events}
+    networks:
+      - backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+
   postgres:
     image: postgres:17.12
     restart: unless-stopped
@@ -77,8 +106,12 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 35s
 
@@ -99,8 +132,12 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 35s
 
@@ -136,8 +173,12 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 35s
 
@@ -166,6 +207,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
     healthcheck:
       test:
